@@ -791,7 +791,7 @@ def choose_menu(title: str, options: Sequence[str]) -> int | None:
     previous = termios.tcgetattr(fd)
     selected = 0
     try:
-        tty.setraw(fd)
+        tty.setcbreak(fd)
         while True:
             _render_tui(title, options, selected, None)
             key = os.read(fd, 1)
@@ -814,7 +814,8 @@ def choose_menu(title: str, options: Sequence[str]) -> int | None:
                     return index
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
-        print("\033[0m\033[?25h", end="", flush=True)
+        sys.stdout.write("\033[0m\033[?25h\033[2J\033[H")
+        sys.stdout.flush()
 
 
 def choose_multiple(title: str, options: Sequence[str]) -> list[int]:
@@ -855,7 +856,7 @@ def choose_multiple(title: str, options: Sequence[str]) -> list[int]:
     selected = 0
     marked: set[int] = set()
     try:
-        tty.setraw(fd)
+        tty.setcbreak(fd)
         while True:
             _render_tui(title, options, selected, marked)
             key = os.read(fd, 1)
@@ -891,7 +892,8 @@ def choose_multiple(title: str, options: Sequence[str]) -> list[int]:
                         marked.add(selected)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
-        print("\033[0m\033[?25h", end="", flush=True)
+        sys.stdout.write("\033[0m\033[?25h\033[2J\033[H")
+        sys.stdout.flush()
 
 
 def pause() -> None:
