@@ -21,12 +21,20 @@ DBU — локальная утилита резервного копирова�
 - `inspect.json` и snapshot-образы могут содержать переменные окружения, пароли, токены и другие секреты. Храните архивы с ограниченным доступом и шифруйте их перед отправкой за пределы доверенного хоста.
 - Утилита предназначена для Linux-хоста с Python 3.11+, Docker CLI и доступом к Docker daemon. Для удалённого Docker daemon bind-mount paths должны существовать на стороне daemon.
 
-## Установка
+## Установка на Linux-сервер
 
-Требуются Python 3.11+, Docker CLI и `curl`. Установка в профиль пользователя:
+Требуются Python 3.11+, Docker CLI и `curl`. [Открыть скрипт установки](https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh).
+
+Установка в профиль пользователя:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh | bash
+```
+
+Системная установка в `/opt/dbu` с командой `/usr/local/bin/dbu`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh | sudo bash -s -- --system
 ```
 
 После установки запуск `dbu` без аргументов открывает меню. Установщик скачивает файлы из GitHub и, если Docker daemon доступен, собирает helper image. Для системной установки используйте ту же команду с окончанием `| sudo bash -s -- --system`. Для системной установки обновление и удаление выполняйте через `sudo`:
