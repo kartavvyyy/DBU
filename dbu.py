@@ -1850,6 +1850,34 @@ def interactive_restore(backup_dir: Path) -> None:
     pause()
 
 
+def interactive_verify_archive(backup_dir: Path) -> None:
+    archives = sorted(
+        {
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar"),
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar.age"),
+        },
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if not archives:
+        print(f"Архивы DBU в {backup_dir} не найдены")
+        pause()
+        return
+
+    labels = [backup_display_name(path) for path in archives]
+    labels.append("Назад")
+    selected = choose_menu(f"Архивы в {backup_dir}", labels)
+    if selected is None or selected == len(archives):
+        return
+
+    archive = archives[selected]
+    identity = prompt_age_identity() if archive.suffix == ".age" else None
+    manifest = verify_archive(archive, age_identity=identity, temp_dir=backup_dir)
+    names = ", ".join(item["name"] for item in manifest["containers"])
+    print(f"Архив проверен: {names}")
+    pause()
+
+
 def interactive_upload_to_s3(backup_dir: Path) -> None:
     settings = load_settings()
     s3_settings = settings["s3"]
@@ -1920,7 +1948,6 @@ def menu(backup_dir: Path) -> None:
                 "Восстановить из бэкапа",
                 "Список резервных копий",
                 "Проверить архив",
-                "Хранение и очистка старых архивов",
                 "Проверить Docker и настройки",
                 "Каталог копий и расписание",
                 "Отправить архив в S3",
@@ -1928,7 +1955,7 @@ def menu(backup_dir: Path) -> None:
                 "Выход",
             ],
         )
-        if choice is None or choice == 9:
+        if choice is None or choice == 8:
             return
         try:
             if choice == 0:
@@ -1939,24 +1966,15 @@ def menu(backup_dir: Path) -> None:
                 list_backups(backup_dir)
                 pause()
             elif choice == 3:
-                archive = Path(input("Путь к архиву: ").strip()).expanduser()
-                identity = prompt_age_identity() if archive.suffix == ".age" else None
-                verify_archive(archive, age_identity=identity, temp_dir=backup_dir)
-                print("Архив прошёл проверку")
-                pause()
+                interactive_verify_archive(backup_dir)
             elif choice == 4:
-                retention_days = load_settings()["retention_days"]
-                days = int(input(f"Хранить дней [{retention_days}]: ").strip() or str(retention_days))
-                prune_backups(backup_dir, days, assume_yes=False)
-                pause()
-            elif choice == 5:
                 doctor(backup_dir)
                 pause()
-            elif choice == 6:
+            elif choice == 5:
                 backup_dir = configure_storage_and_schedule(backup_dir)
-            elif choice == 7:
+            elif choice == 6:
                 interactive_upload_to_s3(backup_dir)
-            elif choice == 8:
+            elif choice == 7:
                 if confirm("Скачать и установить актуальную версию DBU с GitHub?", assume_yes=False):
                     manage_installation("update")
                     print("Обновление завершено. Перезапускаю меню...")

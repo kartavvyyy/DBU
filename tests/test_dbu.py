@@ -148,6 +148,18 @@ class ArchiveVerificationTests(unittest.TestCase):
             label = dbu.backup_display_name(path)
             self.assertIn("app", label)
 
+    def test_interactive_verify_has_storage_path_and_back_choice(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "dbu-backup-example-app.tar"
+            self._write_archive(path)
+            with patch("dbu.choose_menu", return_value=1) as choose_menu:
+                with patch("dbu.verify_archive") as verify_archive:
+                    dbu.interactive_verify_archive(Path(temp_dir))
+            title, labels = choose_menu.call_args.args
+            self.assertIn(temp_dir, title)
+            self.assertEqual(labels[-1], "Назад")
+            verify_archive.assert_not_called()
+
     def test_encrypted_archive_verification_uses_identity_without_persisting_it(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             encrypted = Path(temp_dir) / "backup.tar.age"
