@@ -211,6 +211,7 @@ def default_settings() -> dict[str, Any]:
             "weekday": 0,
             "containers": [],
         },
+        "encryption": {"enabled": False, "recipient": ""},
     }
 
 
@@ -228,12 +229,15 @@ def load_settings() -> dict[str, Any]:
     backup_dir = loaded.get("backup_dir", settings["backup_dir"])
     retention_days = loaded.get("retention_days", settings["retention_days"])
     schedule = loaded.get("schedule", settings["schedule"])
+    encryption = loaded.get("encryption", settings["encryption"])
     if not isinstance(backup_dir, str) or not backup_dir.strip():
         raise DBUError("В настройках DBU неверно задан backup_dir")
     if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 1:
         raise DBUError("В настройках DBU retention_days должен быть целым числом >= 1")
     if not isinstance(schedule, dict):
         raise DBUError("В настройках DBU неверно задан schedule")
+    if not isinstance(encryption, dict):
+        raise DBUError("В настройках DBU неверно задан encryption")
 
     merged_schedule = {**settings["schedule"], **schedule}
     if not isinstance(merged_schedule["enabled"], bool):
@@ -257,9 +261,20 @@ def load_settings() -> dict[str, Any]:
         raise DBUError("В настройках DBU schedule.containers должен быть списком имён контейнеров")
     merged_schedule["containers"] = list(dict.fromkeys(containers))
 
+    merged_encryption = {**settings["encryption"], **encryption}
+    if not isinstance(merged_encryption["enabled"], bool):
+        raise DBUError("В настройках DBU encryption.enabled должен быть boolean")
+    if not isinstance(merged_encryption["recipient"], str):
+        raise DBUError("В настройках DBU encryption.recipient должен быть строкой")
+    if merged_encryption["enabled"]:
+        validate_age_recipient(merged_encryption["recipient"])
+    elif merged_encryption["recipient"]:
+        validate_age_recipient(merged_encryption["recipient"])
+
     settings["backup_dir"] = backup_dir
     settings["retention_days"] = retention_days
     settings["schedule"] = merged_schedule
+    settings["encryption"] = merged_encryption
     return settings
 
 
@@ -296,6 +311,66 @@ def validate_schedule_time(value: str) -> tuple[int, int]:
     if not match:
         raise DBUError("Введите время в формате HH:MM, например 03:30")
     return int(match.group(1)), int(match.group(2))
+
+
+def validate_age_recipient(value: str) -> str:
+    recipient = value.strip()
+    if not re.fullmatch(r"age1[0-9a-z]+", recipient):
+        raise DBUError("Некорректный age recipient; ожидается публичный ключ вида age1…")
+    return recipient
+
+
+def require_age() -> None:
+    if shutil.which("age") is None:
+        raise DBUError("Для age-шифрования нужна команда age. Установите age на сервере.")
+
+
+def resolve_age_identity(identity: Path | None) -> Path:
+    selected = identity or (Path(os.environ["DBU_AGE_IDENTITY"]) if os.environ.get("DBU_AGE_IDENTITY") else None)
+    if selected is None:
+        raise DBUError(
+            "Архив зашифрован age. Укажите --identity PATH или задайте DBU_AGE_IDENTITY; "
+            "приватный ключ не хранится в настройках DBU."
+        )
+    selected = selected.expanduser()
+    if not selected.is_file():
+        raise DBUError(f"Файл age identity не найден: {selected}")
+    return selected
+
+
+def age_encrypt(source: Path, destination: Path, recipient: str) -> None:
+    require_age()
+    run_command(
+        [
+            "age",
+            "--encrypt",
+            "--recipient",
+            validate_age_recipient(recipient),
+            "--output",
+            str(destination),
+            str(source),
+        ]
+    )
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise DBUError("age не создал зашифрованный архив")
+
+
+def age_decrypt(source: Path, destination: Path, identity: Path | None) -> None:
+    require_age()
+    key_path = resolve_age_identity(identity)
+    run_command(
+        [
+            "age",
+            "--decrypt",
+            "--identity",
+            str(key_path),
+            "--output",
+            str(destination),
+            str(source),
+        ]
+    )
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise DBUError("age не создал расшифрованный архив")
 
 
 def replace_cron_block(current: str, managed_lines: Sequence[str]) -> str:
@@ -587,6 +662,10 @@ def create_backup(
     ensure_backup_dir(backup_dir)
     if not names:
         raise DBUError("Не выбраны контейнеры")
+    encryption = load_settings()["encryption"]
+    recipient = validate_age_recipient(encryption["recipient"]) if encryption["enabled"] else ""
+    if encryption["enabled"]:
+        require_age()
 
     unique_names = list(dict.fromkeys(names))
     inspects = {name: docker_inspect(name) for name in unique_names}
@@ -606,13 +685,18 @@ def create_backup(
     stamp = now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond:06d}Z"
     backup_id = stamp
     archive_label = archive_name_label(unique_names)
-    output = backup_dir / f"{BACKUP_PREFIX}{stamp}-{archive_label}.tar"
+    archive_stem = f"{BACKUP_PREFIX}{stamp}-{archive_label}"
+    output_suffix = ".tar.age" if encryption["enabled"] else ".tar"
+    output = backup_dir / f"{archive_stem}{output_suffix}"
     suffix = 1
     while output.exists():
-        output = backup_dir / f"{BACKUP_PREFIX}{stamp}-{archive_label}-{suffix}.tar"
+        output = backup_dir / f"{archive_stem}-{suffix}{output_suffix}"
         suffix += 1
 
-    temporary_archive: Path | None = None
+    temporary_archive: Path | None = backup_dir / f".{archive_stem}.tar.part"
+    encrypted_temporary: Path | None = (
+        backup_dir / f".{output.name}.part" if encryption["enabled"] else None
+    )
     try:
         stopped = stop_containers(inspects, timeout)
         with tempfile.TemporaryDirectory(prefix=".dbu-stage-", dir=backup_dir) as temp:
@@ -679,6 +763,12 @@ def create_backup(
                 "backup_id": backup_id,
                 "source_host": os.uname().nodename if hasattr(os, "uname") else None,
                 "helper_image": HELPER_IMAGE,
+                "encryption": {
+                    "algorithm": "age",
+                    "recipient": recipient,
+                }
+                if encryption["enabled"]
+                else {"algorithm": "none"},
                 "containers": container_records,
                 "files": checksums,
                 "notes": [
@@ -694,19 +784,29 @@ def create_backup(
             manifest_path.chmod(0o600)
 
             root_name = f"dbu_backup_{backup_id}"
-            temporary_archive = output.with_suffix(".tar.part")
+            assert temporary_archive is not None
             with tarfile.open(temporary_archive, mode="w", format=tarfile.PAX_FORMAT) as archive:
                 archive.add(manifest_path, arcname=f"{root_name}/manifest.json")
                 for relative in checksums:
                     archive.add(stage / relative, arcname=f"{root_name}/{relative}")
             temporary_archive.chmod(0o600)
             verify_archive(temporary_archive)
-            os.replace(temporary_archive, output)
+            if encryption["enabled"]:
+                assert encrypted_temporary is not None
+                log("Шифрую архив age")
+                age_encrypt(temporary_archive, encrypted_temporary, recipient)
+                encrypted_temporary.chmod(0o600)
+                os.replace(encrypted_temporary, output)
+                temporary_archive.unlink()
+            else:
+                os.replace(temporary_archive, output)
             output.chmod(0o600)
     except BaseException:
         operation_failed = True
         if temporary_archive is not None:
             temporary_archive.unlink(missing_ok=True)
+        if encrypted_temporary is not None:
+            encrypted_temporary.unlink(missing_ok=True)
         raise
     finally:
         failed_restarts = restart_containers(stopped)
@@ -734,9 +834,20 @@ def _archive_members(archive: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
     return members
 
 
-def verify_archive(path: Path) -> dict[str, Any]:
+def verify_archive(
+    path: Path,
+    age_identity: Path | None = None,
+    temp_dir: Path | None = None,
+) -> dict[str, Any]:
     if not path.is_file():
         raise DBUError(f"Архив не найден: {path}")
+    if path.suffix == ".age":
+        temporary_parent = temp_dir if temp_dir is not None and temp_dir.is_dir() else None
+        with tempfile.TemporaryDirectory(prefix=".dbu-decrypt-", dir=temporary_parent) as temp:
+            decrypted = Path(temp) / "backup.tar"
+            age_decrypt(path, decrypted, age_identity)
+            decrypted.chmod(0o600)
+            return verify_archive(decrypted)
     try:
         with tarfile.open(path, mode="r:") as archive:
             members = _archive_members(archive)
@@ -866,7 +977,22 @@ def restore_backup(
     target_name: str | None,
     scope: str,
     assume_yes: bool,
+    age_identity: Path | None = None,
 ) -> None:
+    if archive_path.suffix == ".age":
+        ensure_backup_dir(backup_dir)
+        with tempfile.TemporaryDirectory(prefix=".dbu-decrypt-", dir=backup_dir) as temp:
+            decrypted = Path(temp) / "backup.tar"
+            age_decrypt(archive_path, decrypted, age_identity)
+            decrypted.chmod(0o600)
+            return restore_backup(
+                decrypted,
+                backup_dir,
+                selected_container=selected_container,
+                target_name=target_name,
+                scope=scope,
+                assume_yes=assume_yes,
+            )
     ensure_docker()
     manifest = verify_archive(archive_path)
     record = container_record(manifest, selected_container)
@@ -1003,7 +1129,10 @@ def restore_backup(
 
 
 def list_backups(backup_dir: Path) -> None:
-    files = sorted(backup_dir.glob(f"{BACKUP_PREFIX}*.tar"), key=lambda path: path.stat().st_mtime)
+    files = sorted(
+        {*backup_dir.glob(f"{BACKUP_PREFIX}*.tar"), *backup_dir.glob(f"{BACKUP_PREFIX}*.tar.age")},
+        key=lambda path: path.stat().st_mtime,
+    )
     if not files:
         print(f"Резервных копий в {backup_dir} пока нет")
         return
@@ -1019,7 +1148,10 @@ def prune_backups(backup_dir: Path, keep_days: int, *, assume_yes: bool) -> None
     cutoff = datetime.now().timestamp() - timedelta(days=keep_days).total_seconds()
     old_files = [
         path
-        for path in backup_dir.glob(f"{BACKUP_PREFIX}*.tar")
+        for path in {
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar"),
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar.age"),
+        }
         if path.is_file() and path.stat().st_mtime < cutoff
     ]
     if not old_files:
@@ -1347,6 +1479,39 @@ def configure_scheduled_containers(
     return candidate
 
 
+def configure_encryption(settings: dict[str, Any]) -> dict[str, Any]:
+    current = settings["encryption"]
+    state = "включено" if current["enabled"] else "выключено"
+    choice = choose_menu(
+        f"Шифрование архивов age ({state})",
+        ["Включить или сменить публичный recipient", "Отключить для новых архивов", "Назад"],
+    )
+    if choice is None or choice == 2:
+        return settings
+
+    candidate = copy.deepcopy(settings)
+    if choice == 1:
+        candidate["encryption"]["enabled"] = False
+        update_settings(candidate, sync_cron=False)
+        print("Шифрование отключено для новых архивов; созданные .age архивы не изменены.")
+        pause()
+        return candidate
+
+    require_age()
+    previous_recipient = current.get("recipient", "")
+    recipient = input(f"Публичный age recipient [{previous_recipient}]: ").strip()
+    recipient = validate_age_recipient(recipient or previous_recipient)
+    print("Приватный identity не сохраняется в DBU или на сервере.")
+    print("Для восстановления потребуется файл identity, соответствующий этому recipient.")
+    if not confirm("Шифровать все новые архивы этим recipient?", assume_yes=False):
+        return settings
+    candidate["encryption"] = {"enabled": True, "recipient": recipient}
+    update_settings(candidate, sync_cron=False)
+    print("Шифрование включено для новых архивов; старые архивы не изменены.")
+    pause()
+    return candidate
+
+
 def configure_storage_and_schedule(backup_dir: Path) -> Path:
     settings = load_settings()
     settings["backup_dir"] = str(backup_dir.expanduser().resolve())
@@ -1358,10 +1523,11 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
                 f"Расписание: {schedule_label(settings['schedule'])}",
                 f"Контейнеры расписания: {schedule_label(settings['schedule']).split('; ', 1)[1]}",
                 f"Срок хранения: {settings['retention_days']} дней",
+                f"Шифрование age: {'включено' if settings['encryption']['enabled'] else 'выключено'}",
                 "Назад",
             ],
         )
-        if choice is None or choice == 4:
+        if choice is None or choice == 5:
             return backup_dir
 
         if choice == 0:
@@ -1398,6 +1564,8 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
             settings = candidate
             print(f"Срок хранения установлен: {days} дней")
             pause()
+        elif choice == 4:
+            settings = configure_encryption(settings)
 
 
 def pause() -> None:
@@ -1467,9 +1635,23 @@ def backup_display_name(path: Path) -> str:
     return path.name
 
 
+def prompt_age_identity(identity: Path | None = None) -> Path:
+    if identity is not None or os.environ.get("DBU_AGE_IDENTITY"):
+        return resolve_age_identity(identity)
+    if not sys.stdin.isatty():
+        return resolve_age_identity(None)
+    value = input("Путь к приватному age identity (ключ в DBU не сохраняется): ").strip()
+    return resolve_age_identity(Path(value) if value else None)
+
+
 def interactive_restore(backup_dir: Path) -> None:
     archives = sorted(
-        backup_dir.glob(f"{BACKUP_PREFIX}*.tar"), key=lambda path: path.stat().st_mtime, reverse=True
+        {
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar"),
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar.age"),
+        },
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
     )
     if not archives:
         print("Архивы DBU не найдены")
@@ -1482,7 +1664,8 @@ def interactive_restore(backup_dir: Path) -> None:
     if archive_index is None:
         return
     archive_path = archives[archive_index]
-    manifest = verify_archive(archive_path)
+    identity = prompt_age_identity() if archive_path.suffix == ".age" else None
+    manifest = verify_archive(archive_path, age_identity=identity, temp_dir=backup_dir)
     records = manifest["containers"]
     if len(records) == 1:
         record_index = 0
@@ -1506,6 +1689,7 @@ def interactive_restore(backup_dir: Path) -> None:
         target_name=target,
         scope=scope,
         assume_yes=False,
+        age_identity=identity,
     )
     pause()
 
@@ -1566,7 +1750,8 @@ def menu(backup_dir: Path) -> None:
                 pause()
             elif choice == 3:
                 archive = Path(input("Путь к архиву: ").strip()).expanduser()
-                verify_archive(archive)
+                identity = prompt_age_identity() if archive.suffix == ".age" else None
+                verify_archive(archive, age_identity=identity, temp_dir=backup_dir)
                 print("Архив прошёл проверку")
                 pause()
             elif choice == 4:
@@ -1612,6 +1797,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("list", help="показать локальные архивы")
     verify = subparsers.add_parser("verify", help="проверить архив и контрольные суммы")
     verify.add_argument("archive", type=Path)
+    verify.add_argument("--identity", type=Path, help="путь к приватному age identity для .age архива")
 
     restore = subparsers.add_parser("restore", help="восстановить данные и/или snapshot-образ")
     restore.add_argument("archive", type=Path)
@@ -1619,6 +1805,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--target", help="существующий целевой контейнер (по умолчанию исходное имя)")
     restore.add_argument("--scope", choices=("all", "data", "image"), default="all")
     restore.add_argument("--yes", action="store_true", help="подтвердить перезапись mount data")
+    restore.add_argument("--identity", type=Path, help="путь к приватному age identity для .age архива")
 
     prune = subparsers.add_parser("prune", help="удалить архивы по сроку хранения")
     prune.add_argument("--keep-days", type=int, default=None)
@@ -1662,7 +1849,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "list":
             list_backups(backup_dir)
         elif args.command == "verify":
-            manifest = verify_archive(args.archive.expanduser())
+            manifest = verify_archive(
+                args.archive.expanduser(),
+                age_identity=args.identity,
+                temp_dir=backup_dir,
+            )
             names = ", ".join(item["name"] for item in manifest["containers"])
             print(f"Архив проверен: {names}")
         elif args.command == "restore":
@@ -1673,6 +1864,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target_name=args.target,
                 scope=args.scope,
                 assume_yes=args.yes,
+                age_identity=args.identity,
             )
         elif args.command == "prune":
             keep_days = args.keep_days if args.keep_days is not None else settings["retention_days"]

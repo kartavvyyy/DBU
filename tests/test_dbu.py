@@ -148,8 +148,30 @@ class ArchiveVerificationTests(unittest.TestCase):
             label = dbu.backup_display_name(path)
             self.assertIn("app", label)
 
+    def test_encrypted_archive_verification_uses_identity_without_persisting_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            encrypted = Path(temp_dir) / "backup.tar.age"
+            identity = Path(temp_dir) / "identity.txt"
+            encrypted.write_bytes(b"mock age ciphertext")
+            identity.write_text("AGE-SECRET-KEY-TEST", encoding="utf-8")
+
+            def fake_decrypt(source: Path, destination: Path, provided_identity: Path | None) -> None:
+                self.assertEqual(source, encrypted)
+                self.assertEqual(provided_identity, identity)
+                self._write_archive(destination)
+
+            with patch("dbu.age_decrypt", side_effect=fake_decrypt):
+                manifest = dbu.verify_archive(encrypted, age_identity=identity)
+            self.assertEqual(manifest["containers"][0]["name"], "app")
+            self.assertNotIn("identity", dbu.default_settings()["encryption"])
+
 
 class SettingsAndScheduleTests(unittest.TestCase):
+    def test_age_recipient_is_validated(self) -> None:
+        self.assertEqual(dbu.validate_age_recipient("age1examplepublicrecipient"), "age1examplepublicrecipient")
+        with self.assertRaises(dbu.DBUError):
+            dbu.validate_age_recipient("AGE-SECRET-KEY-TEST")
+
     def test_schedule_time_is_validated(self) -> None:
         self.assertEqual(dbu.validate_schedule_time("03:45"), (3, 45))
         with self.assertRaises(dbu.DBUError):
@@ -223,8 +245,13 @@ class SettingsAndScheduleTests(unittest.TestCase):
                 settings = dbu.default_settings()
                 settings["backup_dir"] = "/srv/dbu"
                 settings["retention_days"] = 21
+                settings["encryption"] = {
+                    "enabled": True,
+                    "recipient": "age1examplepublicrecipient",
+                }
                 dbu.save_settings(settings)
                 self.assertEqual(dbu.load_settings(), settings)
+                self.assertNotIn("identity", dbu.load_settings()["encryption"])
             finally:
                 dbu.SETTINGS_FILE = original_path
 
