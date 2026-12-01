@@ -320,6 +320,81 @@ class SettingsAndScheduleTests(unittest.TestCase):
         self.assertNotIn("MYSQL_ROOT_PASSWORD=", " ".join(command))
         self.assertIn("mysqldump", " ".join(command))
 
+    def test_compose_project_name_is_validated(self) -> None:
+        self.assertEqual(dbu.compose_project_name(" My-Stack "), "my-stack")
+        with self.assertRaises(dbu.DBUError):
+            dbu.compose_project_name("-bad name")
+
+    def test_compose_restore_relocates_binds_and_snapshot_images(self) -> None:
+        config = {
+            "services": {
+                "app": {
+                    "image": "registry/app:1",
+                    "container_name": "fixed-name",
+                    "build": "./app",
+                    "volumes": [
+                        {"type": "bind", "source": "/srv/app", "target": "/config"},
+                        {"type": "volume", "source": "dbdata", "target": "/var/lib/data"},
+                    ],
+                }
+            },
+            "volumes": {"dbdata": {"name": "orig_dbdata"}},
+            "networks": {"default": {"name": "orig_default"}},
+        }
+        project = {"containers": [{"name": "orig-app-1", "service": "app", "number": "1"}]}
+        records = [
+            {
+                "name": "orig-app-1",
+                "image_ref": "dbu-snapshot:orig",
+                "mounts": [
+                    {
+                        "type": "bind",
+                        "source": "/srv/app",
+                        "destination": "/config",
+                        "source_kind": "directory",
+                    }
+                ],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            prepared, images, warnings = dbu.prepare_compose_restore_config(
+                config,
+                project,
+                records,
+                Path(temp_dir),
+                "orig-restored",
+            )
+            service = prepared["services"]["app"]
+            self.assertEqual(images["app"], "dbu-snapshot:orig")
+            self.assertEqual(service["image"], "dbu-snapshot:orig")
+            self.assertNotIn("build", service)
+            self.assertNotIn("container_name", service)
+            bind_source = service["volumes"][0]["source"]
+            self.assertTrue(bind_source.startswith(temp_dir))
+            self.assertEqual(prepared["name"], "orig-restored")
+            self.assertEqual(warnings, [])
+
+    def test_compose_restore_rejects_unsafe_bind_target(self) -> None:
+        config = {
+            "services": {
+                "app": {
+                    "volumes": [
+                        {"type": "bind", "source": "/srv/app", "target": "/../escape"}
+                    ]
+                }
+            }
+        }
+        records = [{"name": "app-1", "mounts": []}]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaises(dbu.DBUError):
+                dbu.prepare_compose_restore_config(
+                    config,
+                    {"containers": [{"name": "app-1", "service": "app", "number": "1"}]},
+                    records,
+                    Path(temp_dir),
+                    "app-restored",
+                )
+
     @patch("dbu.run_streaming_command")
     def test_database_restore_decompresses_dump_stream(self, run_streaming_command) -> None:
         raw_dump = b"SELECT 1;\n"

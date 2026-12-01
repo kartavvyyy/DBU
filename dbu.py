@@ -18,9 +18,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Sequence
+from typing import Any, BinaryIO, Iterator, Sequence
 from urllib.parse import urlparse
 
 
@@ -797,30 +798,14 @@ def run_streaming_command(
 
 
 def snapshot_mount(mount: dict[str, Any], output: Path) -> None:
-    command = [
-        "docker",
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        "--mount",
-        mount_argument(mount, readonly=True),
-        HELPER_IMAGE,
-        "--one-file-system",
-        "--numeric-owner",
-        "--acls",
-        "--xattrs",
-        "-czpf",
-        "-",
-        "-C",
-        MOUNT_TARGET,
-        ".",
-    ]
-    with output.open("wb") as stream:
-        run_streaming_command(command, stdout=stream)
-
-
-def preflight_bind_mount(container: str, mount: dict[str, Any]) -> None:
+    tar_options = "--numeric-owner --acls --xattrs -czpf -"
+    snapshot_script = (
+        f"if [ -d {MOUNT_TARGET} ]; then "
+        f"exec tar --one-file-system {tar_options} -C {MOUNT_TARGET} .; "
+        f"elif [ -f {MOUNT_TARGET} ]; then "
+        f"exec tar {tar_options} -C / dbu-data; "
+        "else echo 'mount source is neither a file nor a directory' >&2; exit 1; fi"
+    )
     command = [
         "docker",
         "run",
@@ -833,7 +818,27 @@ def preflight_bind_mount(container: str, mount: dict[str, Any]) -> None:
         "/bin/sh",
         HELPER_IMAGE,
         "-c",
-        f"test -e {MOUNT_TARGET}",
+        snapshot_script,
+    ]
+    with output.open("wb") as stream:
+        run_streaming_command(command, stdout=stream)
+
+
+def preflight_bind_mount(container: str, mount: dict[str, Any]) -> str:
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--mount",
+        mount_argument(mount, readonly=True),
+        "--entrypoint",
+        "/bin/sh",
+        HELPER_IMAGE,
+        "-c",
+        f"if [ -d {MOUNT_TARGET} ]; then printf directory; "
+        f"elif [ -f {MOUNT_TARGET} ]; then printf file; else exit 3; fi",
     ]
     result = run_command(command, check=False)
     if result.returncode:
@@ -847,14 +852,189 @@ def preflight_bind_mount(container: str, mount: dict[str, Any]) -> None:
             f"Не удалось проверить bind mount {container}:{mount['destination']} "
             f"({mount['source']}): {detail}"
         )
+    kind = result.stdout.decode("utf-8", errors="replace").strip()
+    if kind not in {"directory", "file"}:
+        raise DBUError(
+            f"Неизвестный тип bind source {mount['source']} для "
+            f"{container}:{mount['destination']}"
+        )
+    return kind
 
 
-def preflight_bind_mounts(inspects: dict[str, dict[str, Any]]) -> None:
+def preflight_bind_mounts(inspects: dict[str, dict[str, Any]]) -> dict[tuple[str, str], str]:
+    kinds: dict[tuple[str, str], str] = {}
     for container, inspect in inspects.items():
         for mount in persistent_mounts(inspect):
             if mount["type"] == "bind":
                 log(f"Проверяю bind mount {container}:{mount['destination']}")
-                preflight_bind_mount(container, mount)
+                kinds[(container, mount["destination"])] = preflight_bind_mount(container, mount)
+    return kinds
+
+
+def capture_compose_projects(
+    inspects: dict[str, dict[str, Any]], stage: Path, checksums: dict[str, str]
+) -> list[dict[str, Any]]:
+    groups: dict[tuple[str, str, tuple[str, ...]], list[dict[str, Any]]] = {}
+    for container_name, inspect in inspects.items():
+        labels = (inspect.get("Config") or {}).get("Labels") or {}
+        project = labels.get("com.docker.compose.project")
+        working_dir = labels.get("com.docker.compose.project.working_dir")
+        config_files = labels.get("com.docker.compose.project.config_files")
+        service = labels.get("com.docker.compose.service")
+        if not (project and working_dir and config_files and service):
+            continue
+        files = tuple(
+            str(
+                (Path(value.strip()).expanduser() if Path(value.strip()).is_absolute() else Path(working_dir) / value.strip()).resolve()
+            )
+            for value in config_files.split(",")
+            if value.strip()
+        )
+        if not files:
+            continue
+        key = (str(project), str(Path(working_dir).expanduser().resolve()), files)
+        groups.setdefault(key, []).append(
+            {
+                "name": container_name,
+                "service": str(service),
+                "number": str(labels.get("com.docker.compose.container-number", "1")),
+            }
+        )
+
+    projects: list[dict[str, Any]] = []
+    for (project, working_dir, config_files), containers in groups.items():
+        command = ["docker", "compose", "--project-directory", working_dir]
+        for config_file in config_files:
+            command.extend(["--file", config_file])
+        command.extend(["config", "--format", "json"])
+        result = run_command(command, check=False)
+        if result.returncode:
+            log(f"ПРЕДУПРЕЖДЕНИЕ: Compose-конфиг проекта {project} не сохранён")
+            continue
+        try:
+            resolved_config = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            log(f"ПРЕДУПРЕЖДЕНИЕ: Compose вернул некорректный config для {project}")
+            continue
+        if not isinstance(resolved_config, dict) or not isinstance(
+            resolved_config.get("services"), dict
+        ):
+            log(f"ПРЕДУПРЕЖДЕНИЕ: Compose config проекта {project} не содержит services")
+            continue
+
+        project_slug = safe_component(project)
+        config_path = stage / "compose" / project_slug / "compose.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config_path.write_text(json.dumps(resolved_config, indent=2), encoding="utf-8")
+        config_path.chmod(0o600)
+        relative = config_path.relative_to(stage).as_posix()
+        checksums[relative] = file_hash(config_path)
+
+        all_names_result = run_command(
+            [
+                "docker",
+                "container",
+                "ls",
+                "-a",
+                "--filter",
+                f"label=com.docker.compose.project={project}",
+                "--format",
+                "{{.Names}}",
+            ],
+            check=False,
+        )
+        project_names = set(
+            all_names_result.stdout.decode("utf-8", errors="replace").splitlines()
+        )
+        saved_names = {item["name"] for item in containers}
+        projects.append(
+            {
+                "name": project,
+                "working_dir": working_dir,
+                "config_archive": relative,
+                "complete": not all_names_result.returncode and project_names <= saved_names,
+                "containers": containers,
+            }
+        )
+    return projects
+
+
+def prepare_compose_restore_config(
+    config: dict[str, Any],
+    project: dict[str, Any],
+    container_records: Sequence[dict[str, Any]],
+    restore_dir: Path,
+    target_project: str,
+) -> tuple[dict[str, Any], dict[str, str], list[str]]:
+    config = copy.deepcopy(config)
+    services = config.get("services")
+    if not isinstance(services, dict):
+        raise DBUError("Compose config не содержит services")
+    records_by_name = {record.get("name"): record for record in container_records}
+    bind_kinds: dict[tuple[str, str], str] = {}
+    services_by_name: dict[str, list[dict[str, Any]]] = {}
+    for saved in project.get("containers", []):
+        service_name = saved.get("service")
+        record = records_by_name.get(saved.get("name"))
+        if not service_name or not record:
+            continue
+        services_by_name.setdefault(service_name, []).append(record)
+        for mount in record.get("mounts", []):
+            if mount.get("type") == "bind":
+                bind_kinds[(service_name, mount.get("destination", ""))] = mount.get(
+                    "source_kind", "directory"
+                )
+
+    image_overrides: dict[str, str] = {}
+    warnings: list[str] = []
+    for service_name, records in services_by_name.items():
+        refs = {record.get("image_ref") for record in records if record.get("image_ref")}
+        if len(records) == 1 and len(refs) == 1:
+            image_overrides[service_name] = next(iter(refs))
+        elif len(refs) > 1:
+            warnings.append(
+                f"Для replicated service {service_name} snapshot images различаются; будет использован исходный image."
+            )
+
+    for service_name, service in services.items():
+        if not isinstance(service, dict):
+            raise DBUError(f"Некорректная Compose service: {service_name}")
+        service.pop("container_name", None)
+        # docker compose config already resolves env_file values into environment.
+        service.pop("env_file", None)
+        if service_name in image_overrides:
+            service["image"] = image_overrides[service_name]
+            service.pop("build", None)
+
+        volumes = service.get("volumes", [])
+        if not isinstance(volumes, list):
+            raise DBUError(f"Неподдерживаемый формат volumes для service {service_name}")
+        for volume in volumes:
+            if not isinstance(volume, dict) or volume.get("type") != "bind":
+                continue
+            target = str(volume.get("target") or "")
+            target_path = PurePosixPath(target)
+            if not target_path.is_absolute() or any(part == ".." for part in target_path.parts):
+                raise DBUError(f"Небезопасный Compose bind target: {target}")
+            path_parts = target_path.parts[1:] or ("root",)
+            host_source = restore_dir / "binds" / safe_component(service_name) / Path(*path_parts)
+            kind = bind_kinds.get((service_name, target), "directory")
+            if kind == "file":
+                host_source.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                host_source.touch(exist_ok=True)
+            else:
+                host_source.mkdir(parents=True, exist_ok=True, mode=0o700)
+            volume["source"] = str(host_source)
+
+    for resource_group in ("volumes", "networks"):
+        resources = config.get(resource_group, {})
+        if isinstance(resources, dict):
+            for resource in resources.values():
+                if isinstance(resource, dict):
+                    resource.pop("external", None)
+                    resource.pop("name", None)
+    config["name"] = target_project
+    return config, image_overrides, warnings
 
 
 def commit_container(name: str, image_path: Path, backup_id: str, slug: str) -> str:
@@ -896,7 +1076,7 @@ def create_backup(
 
     unique_names = list(dict.fromkeys(names))
     inspects = {name: docker_inspect(name) for name in unique_names}
-    preflight_bind_mounts(inspects)
+    bind_mount_kinds = preflight_bind_mounts(inspects)
     running = [
         name for name, item in inspects.items() if (item.get("State") or {}).get("Running")
     ]
@@ -945,6 +1125,7 @@ def create_backup(
             stage = Path(temp)
             container_records: list[dict[str, Any]] = []
             checksums: dict[str, str] = {}
+            compose_projects = capture_compose_projects(inspects, stage, checksums)
 
             for name, inspect in inspects.items():
                 slug = safe_component(name)
@@ -989,7 +1170,12 @@ def create_backup(
                     mount_path.chmod(0o600)
                     relative = mount_path.relative_to(stage).as_posix()
                     checksums[relative] = file_hash(mount_path)
-                    mount_records.append({**mount, "archive": relative})
+                    mount_record = {**mount, "archive": relative}
+                    if mount["type"] == "bind":
+                        mount_record["source_kind"] = bind_mount_kinds.get(
+                            (name, mount["destination"]), "directory"
+                        )
+                    mount_records.append(mount_record)
 
                 image_ref: str | None = None
                 image_relative: str | None = None
@@ -1025,9 +1211,11 @@ def create_backup(
                 if encryption["enabled"]
                 else {"algorithm": "none"},
                 "containers": container_records,
+                "compose_projects": compose_projects,
                 "files": checksums,
                 "notes": [
                     "inspect.json and image metadata may contain credentials and secrets.",
+                    "resolved Compose configs may contain interpolated environment secrets.",
                     "tmpfs and other non-persistent mounts are not included.",
                     "bind mounts under proc, sys, dev, or run are excluded; tar does not cross device boundaries.",
                     "configured PostgreSQL/MySQL logical dumps are stored as gzip-compressed SQL files.",
@@ -1186,6 +1374,58 @@ def verify_archive(
         raise DBUError(f"Не удалось проверить архив {path}: {exc}") from exc
 
 
+@contextmanager
+def plaintext_archive(
+    archive_path: Path, backup_dir: Path, age_identity: Path | None
+) -> Iterator[Path]:
+    if archive_path.suffix != ".age":
+        yield archive_path
+        return
+    ensure_backup_dir(backup_dir)
+    with tempfile.TemporaryDirectory(prefix=".dbu-compose-decrypt-", dir=backup_dir) as temp:
+        decrypted = Path(temp) / "backup.tar"
+        age_decrypt(archive_path, decrypted, age_identity)
+        decrypted.chmod(0o600)
+        yield decrypted
+
+
+def extract_archive_member(archive_path: Path, relative: str, destination: Path) -> None:
+    safe_relative = safe_archive_path(relative)
+    with tarfile.open(archive_path, mode="r:") as archive:
+        members = _archive_members(archive)
+        manifest_names = [
+            name for name, member in members.items()
+            if name.endswith("/manifest.json") and member.isfile()
+        ]
+        if len(manifest_names) != 1:
+            raise DBUError("В архиве отсутствует корректный manifest.json")
+        root = manifest_names[0].rsplit("/", 1)[0]
+        member = members.get(f"{root}/{safe_relative.as_posix()}")
+        if member is None or not member.isfile():
+            raise DBUError(f"Файл в архиве не найден: {relative}")
+        source = archive.extractfile(member)
+        if source is None:
+            raise DBUError(f"Не удалось прочитать файл из архива: {relative}")
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with source, destination.open("wb") as target:
+            shutil.copyfileobj(source, target, length=1024 * 1024)
+        destination.chmod(0o600)
+
+
+def load_compose_snapshot_image(
+    archive_path: Path, relative: str, backup_dir: Path
+) -> None:
+    with tempfile.NamedTemporaryFile(
+        prefix="dbu-compose-image-", suffix=".tar", dir=backup_dir, delete=False
+    ) as stream:
+        image_path = Path(stream.name)
+    try:
+        extract_archive_member(archive_path, relative, image_path)
+        run_command(["docker", "image", "load", "--input", str(image_path)])
+    finally:
+        image_path.unlink(missing_ok=True)
+
+
 def container_record(manifest: dict[str, Any], requested: str | None) -> dict[str, Any]:
     containers = manifest["containers"]
     if requested:
@@ -1206,45 +1446,35 @@ def restore_mount(
     target_mount: dict[str, Any], source: BinaryIO, *, clear_first: bool
 ) -> None:
     mount_option = mount_argument(target_mount, readonly=False)
+    tar_command = "tar --numeric-owner --same-owner --acls --xattrs -xzpf -"
     if clear_first:
-        command = [
-            "docker",
-            "run",
-            "--rm",
-            "-i",
-            "--network",
-            "none",
-            "--mount",
-            mount_option,
-            "--entrypoint",
-            "/bin/sh",
-            HELPER_IMAGE,
-            "-c",
+        directory_restore = (
             f"find {MOUNT_TARGET} -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} + && "
-            f"exec tar --numeric-owner --same-owner --acls --xattrs -xzpf - -C {MOUNT_TARGET}",
-        ]
+            f"exec {tar_command} -C {MOUNT_TARGET}"
+        )
     else:
-        command = [
-            "docker",
-            "run",
-            "--rm",
-            "-i",
-            "--network",
-            "none",
-            "--mount",
-            mount_option,
-            "--entrypoint",
-            "tar",
-            HELPER_IMAGE,
-            "--numeric-owner",
-            "--same-owner",
-            "--acls",
-            "--xattrs",
-            "-xzpf",
-            "-",
-            "-C",
-            MOUNT_TARGET,
-        ]
+        directory_restore = f"exec {tar_command} -C {MOUNT_TARGET}"
+    file_restore = f"exec {tar_command} -C /"
+    script = (
+        f"if [ -d {MOUNT_TARGET} ]; then {directory_restore}; "
+        f"elif [ -f {MOUNT_TARGET} ]; then {file_restore}; "
+        "else echo 'mount target is neither a file nor a directory' >&2; exit 1; fi"
+    )
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--network",
+        "none",
+        "--mount",
+        mount_option,
+        "--entrypoint",
+        "/bin/sh",
+        HELPER_IMAGE,
+        "-c",
+        script,
+    ]
     run_streaming_command(command, source=source)
 
 
@@ -2143,6 +2373,233 @@ def interactive_restore(backup_dir: Path) -> None:
     pause()
 
 
+def compose_restore_targets(project_name: str) -> dict[tuple[str, str], str]:
+    result = run_command(
+        [
+            "docker",
+            "container",
+            "ls",
+            "-a",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={project_name}",
+        ]
+    )
+    ids = result.stdout.decode("utf-8", errors="replace").splitlines()
+    if not ids:
+        raise DBUError(f"Compose-проект {project_name} не создал контейнеры")
+    targets: dict[tuple[str, str], str] = {}
+    for inspect in docker_json("container", "inspect", *ids):
+        labels = (inspect.get("Config") or {}).get("Labels") or {}
+        service = labels.get("com.docker.compose.service")
+        if not service:
+            continue
+        number = str(labels.get("com.docker.compose.container-number", "1"))
+        targets[(str(service), number)] = str(inspect.get("Id") or "")
+    return targets
+
+
+def compose_project_name(value: str) -> str:
+    name = value.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name):
+        raise DBUError("Compose project name: lowercase буквы, цифры, '-' и '_' (первый символ — буква/цифра)")
+    return name
+
+
+def restore_compose_project(
+    archive_path: Path,
+    manifest: dict[str, Any],
+    project: dict[str, Any],
+    backup_dir: Path,
+) -> None:
+    if not project.get("complete"):
+        raise DBUError(
+            f"Бэкап содержит не все контейнеры Compose-проекта {project['name']}. "
+            "Создайте новый архив, выбрав все контейнеры проекта."
+        )
+    if shutil.which("docker") is None:
+        raise DBUError("Docker CLI не найден")
+    run_command(["docker", "compose", "version"])
+
+    base_dir = pick_backup_directory(Path.home())
+    if base_dir is None:
+        return
+    original_name = str(project["name"])
+    default_name = re.sub(r"[^a-z0-9_-]+", "-", original_name.lower()).strip("-_")
+    default_name = (default_name[:42] or "compose") + "-restored"
+    timestamp = datetime.now().strftime("%y%m%d%H%M%S")
+    default_name = f"{default_name}-{timestamp}"
+    target_project = input(f"Новое имя Compose-проекта [{default_name}]: ").strip() or default_name
+    target_project = compose_project_name(target_project)
+    if target_project == original_name:
+        raise DBUError("Для side-by-side восстановления нужно новое имя Compose-проекта")
+
+    existing = run_command(
+        [
+            "docker",
+            "container",
+            "ls",
+            "-a",
+            "-q",
+            "--filter",
+            f"label=com.docker.compose.project={target_project}",
+        ],
+        check=False,
+    )
+    if existing.returncode:
+        detail = existing.stderr.decode("utf-8", errors="replace").strip()
+        raise DBUError(detail or "Не удалось проверить существующий Compose project")
+    if existing.stdout.strip():
+        raise DBUError(f"Compose-проект {target_project} уже существует; выберите другое имя")
+
+    restore_dir = base_dir / f"dbu-compose-{target_project}"
+    if restore_dir.exists():
+        raise DBUError(f"Каталог восстановления уже существует: {restore_dir}")
+    container_count = len(project.get("containers", []))
+    print(f"Будет создан отдельный Compose-проект {target_project} в {restore_dir}.")
+    print(f"Будет восстановлено контейнеров: {container_count}; bind mounts будут изолированы в этой папке.")
+    print("Проверьте host ports и внешние secrets/configs; они могут потребовать ручной настройки.")
+    if not confirm("Создать проект, восстановить данные и запустить сервисы?", assume_yes=False):
+        return
+
+    restore_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
+    try:
+        compose_path = restore_dir / "compose.yaml"
+        extract_archive_member(archive_path, project["config_archive"], compose_path)
+        try:
+            config = json.loads(compose_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DBUError(f"Compose config в архиве некорректен: {exc}") from exc
+
+        config, image_overrides, warnings = prepare_compose_restore_config(
+            config,
+            project,
+            manifest["containers"],
+            restore_dir,
+            target_project,
+        )
+        compose_path.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
+        compose_path.chmod(0o600)
+        for warning in warnings:
+            log("ПРЕДУПРЕЖДЕНИЕ: " + warning)
+
+        records_by_name = {item["name"]: item for item in manifest["containers"]}
+        image_records: dict[str, dict[str, Any]] = {}
+        for saved in project["containers"]:
+            record = records_by_name.get(saved["name"])
+            if record and record.get("image_ref") in image_overrides.values():
+                image_records.setdefault(record["image_ref"], record)
+        for image_ref, record in image_records.items():
+            if record.get("image_archive"):
+                log(f"Загружаю snapshot image {image_ref}")
+                load_compose_snapshot_image(archive_path, record["image_archive"], backup_dir)
+
+        profiles: set[str] = set()
+        for saved in project["containers"]:
+            service = config["services"].get(saved["service"], {})
+            profiles.update(service.get("profiles", []) if isinstance(service, dict) else [])
+        compose_base = ["docker", "compose", "--project-name", target_project]
+        for profile in sorted(profiles):
+            compose_base.extend(["--profile", str(profile)])
+        compose_base.extend(["--file", str(compose_path)])
+
+        log("Создаю Compose-контейнеры без запуска")
+        run_command([*compose_base, "create"])
+        targets = compose_restore_targets(target_project)
+        targets_by_source: dict[str, str] = {}
+        for saved in project["containers"]:
+            key = (str(saved["service"]), str(saved.get("number", "1")))
+            target_id = targets.get(key)
+            if not target_id:
+                raise DBUError(f"Не найден target для Compose service {key[0]} container #{key[1]}")
+            targets_by_source[saved["name"]] = target_id
+
+        for saved in project["containers"]:
+            record = records_by_name[saved["name"]]
+            if record.get("mounts"):
+                restore_backup(
+                    archive_path,
+                    backup_dir,
+                    selected_container=saved["name"],
+                    target_name=targets_by_source[saved["name"]],
+                    scope="data",
+                    assume_yes=True,
+                )
+
+        database_services = sorted(
+            {
+                str(saved["service"])
+                for saved in project["containers"]
+                if records_by_name[saved["name"]].get("database_dump")
+            }
+        )
+        if database_services:
+            log("Запускаю DB services для импорта logical dumps")
+            run_command([*compose_base, "up", "-d", "--no-build", *database_services])
+            targets = compose_restore_targets(target_project)
+            for saved in project["containers"]:
+                record = records_by_name[saved["name"]]
+                if not record.get("database_dump"):
+                    continue
+                key = (str(saved["service"]), str(saved.get("number", "1")))
+                target_id = targets.get(key)
+                if target_id:
+                    restore_backup(
+                        archive_path,
+                        backup_dir,
+                        selected_container=saved["name"],
+                        target_name=target_id,
+                        scope="database",
+                        assume_yes=True,
+                    )
+
+        log(f"Запускаю Compose-проект {target_project}")
+        run_command([*compose_base, "up", "-d", "--no-build"])
+    except (DBUError, OSError, ValueError) as exc:
+        raise DBUError(
+            f"Compose restore не завершён; проект может быть создан частично. "
+            f"Каталог и config сохранены в {restore_dir}: {exc}"
+        ) from exc
+    print(f"Compose-проект запущен: {target_project}")
+    print(f"Compose config: {compose_path}")
+
+
+def interactive_restore_compose(backup_dir: Path) -> None:
+    archives = sorted(
+        {*backup_dir.glob(f"{BACKUP_PREFIX}*.tar"), *backup_dir.glob(f"{BACKUP_PREFIX}*.tar.age")},
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if not archives:
+        print("Архивы DBU не найдены")
+        pause()
+        return
+    archive_index = choose_menu("Архив для Compose restore", [backup_display_name(path) for path in archives])
+    if archive_index is None:
+        return
+    archive = archives[archive_index]
+    identity = prompt_age_identity() if archive.suffix == ".age" else None
+    with plaintext_archive(archive, backup_dir, identity) as plain_archive:
+        manifest = verify_archive(plain_archive)
+        projects = manifest.get("compose_projects", [])
+        if not projects:
+            print("В архиве нет сохранённой Compose-конфигурации")
+            pause()
+            return
+        project_index = choose_menu(
+            "Выберите Compose-проект",
+            [
+                f"{item['name']} ({len(item.get('containers', []))} контейнеров; "
+                f"{'полный' if item.get('complete') else 'частичный'} архив)"
+                for item in projects
+            ],
+        )
+        if project_index is None:
+            return
+        restore_compose_project(plain_archive, manifest, projects[project_index], backup_dir)
+    pause()
+
+
 def interactive_verify_archive(backup_dir: Path) -> None:
     archives = sorted(
         {
@@ -2239,6 +2696,7 @@ def menu(backup_dir: Path) -> None:
             [
                 "Создать бэкап контейнеров",
                 "Восстановить из бэкапа",
+                "Восстановить Compose-проект",
                 "Список резервных копий",
                 "Проверить архив",
                 "Проверить Docker и настройки",
@@ -2248,7 +2706,7 @@ def menu(backup_dir: Path) -> None:
                 "Выход",
             ],
         )
-        if choice is None or choice == 8:
+        if choice is None or choice == 9:
             return
         try:
             if choice == 0:
@@ -2256,18 +2714,20 @@ def menu(backup_dir: Path) -> None:
             elif choice == 1:
                 interactive_restore(backup_dir)
             elif choice == 2:
+                interactive_restore_compose(backup_dir)
+            elif choice == 3:
                 list_backups(backup_dir)
                 pause()
-            elif choice == 3:
-                interactive_verify_archive(backup_dir)
             elif choice == 4:
+                interactive_verify_archive(backup_dir)
+            elif choice == 5:
                 doctor(backup_dir)
                 pause()
-            elif choice == 5:
-                backup_dir = configure_storage_and_schedule(backup_dir)
             elif choice == 6:
-                interactive_upload_to_s3(backup_dir)
+                backup_dir = configure_storage_and_schedule(backup_dir)
             elif choice == 7:
+                interactive_upload_to_s3(backup_dir)
+            elif choice == 8:
                 if confirm("Скачать и установить актуальную версию DBU с GitHub?", assume_yes=False):
                     manage_installation("update")
                     print("Обновление завершено. Перезапускаю меню...")
