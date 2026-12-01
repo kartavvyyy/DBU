@@ -5,7 +5,7 @@ REPOSITORY="kartavvyyy/DBU"
 REF="${DBU_REF:-main}"
 HELPER_IMAGE="${DBU_HELPER_IMAGE:-dbu-helper:1}"
 ACTION="install"
-MODE="user"
+MODE=""
 
 for arg in "$@"; do
   case "$arg" in
@@ -42,8 +42,16 @@ if [[ -n "${SUDO_USER:-}" ]] && command -v getent >/dev/null 2>&1; then
   [[ -n "$resolved_home" ]] && CALLER_HOME="$resolved_home"
 fi
 
-if [[ "$ACTION" != "install" && "$MODE" == "user" && "$SOURCE_DIR" == "/opt/dbu" ]]; then
-  MODE="system"
+if [[ -z "$MODE" ]]; then
+  if [[ "$ACTION" != "install" && "$SOURCE_DIR" == "/opt/dbu" ]]; then
+    MODE="system"
+  elif [[ "$ACTION" != "install" && "$SOURCE_DIR" == "$CALLER_HOME/.local/share/dbu" ]]; then
+    MODE="user"
+  elif [[ "$EUID" -eq 0 ]]; then
+    MODE="system"
+  else
+    MODE="user"
+  fi
 fi
 
 if [[ "$MODE" == "system" ]]; then

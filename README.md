@@ -25,10 +25,10 @@ DBU — локальная утилита резервного копирова�
 
 Требуются Python 3.11+, Docker CLI и `curl`. [Открыть скрипт установки](https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh).
 
-Установка в профиль пользователя:
+Установка в профиль пользователя (для root укажите `--user` явно):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh | bash -s -- --user
 ```
 
 Системная установка в `/opt/dbu` с командой `/usr/local/bin/dbu`:
@@ -53,6 +53,13 @@ sudo dbu remove
 
 ```bash
 docker build -f ~/.local/share/dbu/Dockerfile.helper -t dbu-helper:1 ~/.local/share/dbu
+```
+
+Запуск installer от `root` без `--user` автоматически выбирает системную установку, чтобы команда `dbu` сразу была в `PATH`. Если ранее установили DBU в `/root/.local/bin`, временно исправьте текущую сессию так:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+dbu
 ```
 
 Ручной запуск из рабочей копии без установки: `python3 dbu.py menu`. Место хранения по умолчанию — `$XDG_STATE_HOME/dbu/backups` или `~/.local/state/dbu/backups`; переопределяется через `DBU_BACKUP_DIR`. `DBU_HELPER_IMAGE` позволяет задать другое имя helper-образа. DBU не устанавливает сам Docker.
