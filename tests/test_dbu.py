@@ -53,6 +53,17 @@ class MountTests(unittest.TestCase):
         with self.assertRaises(dbu.DBUError):
             dbu.persistent_mounts(inspect)
 
+    def test_pseudo_filesystem_bind_mounts_are_skipped(self) -> None:
+        inspect = {
+            "Mounts": [
+                {"Type": "bind", "Source": "/proc", "Destination": "/host/proc"},
+                {"Type": "bind", "Source": "/srv/app/procurement", "Destination": "/data"},
+            ]
+        }
+        result = dbu.persistent_mounts(inspect)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["source"], "/srv/app/procurement")
+
 
 class ArchivePathTests(unittest.TestCase):
     def test_parent_traversal_is_rejected(self) -> None:
@@ -156,6 +167,19 @@ class SettingsAndScheduleTests(unittest.TestCase):
         }
         lines = dbu.schedule_cron_lines(settings)
         self.assertIn("5 1 * * 1", lines[0])
+
+    def test_schedule_can_target_only_selected_containers(self) -> None:
+        settings = dbu.default_settings()
+        settings["schedule"] = {
+            "enabled": True,
+            "frequency": "daily",
+            "time": "02:15",
+            "weekday": 0,
+            "containers": ["api", "postgres"],
+        }
+        line = dbu.schedule_cron_lines(settings)[0]
+        self.assertIn("backup api postgres --yes", line)
+        self.assertNotIn("--all", line)
 
     def test_crontab_update_preserves_unmanaged_lines(self) -> None:
         current = "@reboot /usr/local/bin/service\n"

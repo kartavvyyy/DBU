@@ -101,6 +101,11 @@ def archive_name_label(names: Sequence[str]) -> str:
     return "-".join(parts) or "containers"
 
 
+def is_pseudo_filesystem_path(value: str) -> bool:
+    normalized = posixpath.normpath(value)
+    return re.search(r"(?:^|/)(?:proc|sys|dev|run)(?:/|$)", normalized) is not None
+
+
 def persistent_mounts(inspect: dict[str, Any]) -> list[dict[str, Any]]:
     mounts = inspect.get("Mounts") or []
     selected: list[dict[str, Any]] = []
@@ -111,6 +116,11 @@ def persistent_mounts(inspect: dict[str, Any]) -> list[dict[str, Any]]:
         source = mount.get("Name") if mount_type == "volume" else mount.get("Source")
         destination = mount.get("Destination")
         if not source or not destination:
+            continue
+        if mount_type == "bind" and (
+            is_pseudo_filesystem_path(str(source))
+            or is_pseudo_filesystem_path(str(destination))
+        ):
             continue
         if "," in str(source):
             raise DBUError(
@@ -199,6 +209,7 @@ def default_settings() -> dict[str, Any]:
             "frequency": "daily",
             "time": "03:00",
             "weekday": 0,
+            "containers": [],
         },
     }
 
@@ -239,6 +250,12 @@ def load_settings() -> dict[str, Any]:
         or not 0 <= merged_schedule["weekday"] <= 6
     ):
         raise DBUError("В настройках DBU weekday должен быть числом от 0 до 6")
+    containers = merged_schedule.get("containers", [])
+    if not isinstance(containers, list) or any(
+        not isinstance(name, str) or not name.strip() for name in containers
+    ):
+        raise DBUError("В настройках DBU schedule.containers должен быть списком имён контейнеров")
+    merged_schedule["containers"] = list(dict.fromkeys(containers))
 
     settings["backup_dir"] = backup_dir
     settings["retention_days"] = retention_days
@@ -342,7 +359,9 @@ def schedule_cron_lines(
     script = shlex.quote(script_path or str(Path(__file__).resolve()))
     log_path = shlex.quote(str(backup_dir / "dbu-cron.log"))
     backup_command = (
-        f"{executable} {script} --backup-dir {quoted_dir} backup --all --yes"
+        f"{executable} {script} --backup-dir {quoted_dir} backup "
+        f"{'--all' if not schedule.get('containers') else ' '.join(shlex.quote(name) for name in schedule['containers'])} "
+        "--yes"
     )
     retention_command = (
         f"{executable} {script} --backup-dir {quoted_dir} "
@@ -489,6 +508,7 @@ def snapshot_mount(mount: dict[str, Any], output: Path) -> None:
         "--mount",
         mount_argument(mount, readonly=True),
         HELPER_IMAGE,
+        "--one-file-system",
         "--numeric-owner",
         "--acls",
         "--xattrs",
@@ -575,7 +595,17 @@ def create_backup(
                 checksums[inspect_path.relative_to(stage).as_posix()] = file_hash(inspect_path)
 
                 mount_records: list[dict[str, Any]] = []
-                for index, mount in enumerate(persistent_mounts(inspect)):
+                all_mounts = inspect.get("Mounts") or []
+                mounts = persistent_mounts(inspect)
+                persistent_mount_count = sum(
+                    1 for mount in all_mounts if mount.get("Type") in {"volume", "bind"}
+                )
+                if persistent_mount_count > len(mounts):
+                    log(
+                        f"Пропущено виртуальных/неподдерживаемых mounts: "
+                        f"{persistent_mount_count - len(mounts)}"
+                    )
+                for index, mount in enumerate(mounts):
                     archive_name = f"mount-{index:03d}.tar"
                     mount_path = mounts_dir / archive_name
                     log(f"Сохраняю {name}:{mount['destination']} ({mount['type']})")
@@ -616,6 +646,7 @@ def create_backup(
                 "notes": [
                     "inspect.json and image metadata may contain credentials and secrets.",
                     "tmpfs and other non-persistent mounts are not included.",
+                    "bind mounts under proc, sys, dev, or run are excluded; tar does not cross device boundaries.",
                 ],
             }
             manifest_path = stage / "manifest.json"
@@ -1045,22 +1076,28 @@ def choose_menu(title: str, options: Sequence[str]) -> int | None:
         sys.stdout.flush()
 
 
-def choose_multiple(title: str, options: Sequence[str]) -> list[int]:
+def choose_multiple(
+    title: str, options: Sequence[str], initial_selected: Sequence[int] = ()
+) -> list[int]:
     if not options:
         return []
+    initial = sorted({index for index in initial_selected if 0 <= index < len(options)})
     if not sys.stdin.isatty() or not sys.stdout.isatty() or sys.platform == "win32":
         print(f"\n{title}")
         for index, option in enumerate(options, start=1):
-            print(f"{index}) {option}")
-        print("Введите номера через запятую, 'all' — все, пусто — назад")
+            marker = "x" if index - 1 in initial else " "
+            print(f"[{marker}] {index}) {option}")
+        print("Введите номера через запятую, 'all' — все, 'none' — ничего, Enter — оставить выбор")
         try:
             answer = input("> ").strip().lower()
         except EOFError:
             return []
         if not answer:
-            return []
+            return initial
         if answer == "all":
             return list(range(len(options)))
+        if answer == "none":
+            return []
         chosen: list[int] = []
         try:
             for value in answer.split(","):
@@ -1081,7 +1118,7 @@ def choose_multiple(title: str, options: Sequence[str]) -> list[int]:
     fd = sys.stdin.fileno()
     previous = termios.tcgetattr(fd)
     selected = 0
-    marked: set[int] = set()
+    marked: set[int] = set(initial)
     try:
         tty.setcbreak(fd)
         while True:
@@ -1158,11 +1195,20 @@ def pick_backup_directory(initial: Path) -> Path | None:
 
 def schedule_label(schedule: dict[str, Any]) -> str:
     if not schedule["enabled"]:
-        return "выключено"
-    if schedule["frequency"] == "daily":
-        return f"ежедневно в {schedule['time']}"
-    weekday_names = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
-    return f"каждый {weekday_names[schedule['weekday']]} в {schedule['time']}"
+        timing = "выключено"
+    elif schedule["frequency"] == "daily":
+        timing = f"ежедневно в {schedule['time']}"
+    else:
+        weekday_names = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+        timing = f"каждый {weekday_names[schedule['weekday']]} в {schedule['time']}"
+    containers = schedule.get("containers", [])
+    if not containers:
+        container_scope = "все контейнеры"
+    elif len(containers) <= 2:
+        container_scope = ", ".join(containers)
+    else:
+        container_scope = f"{', '.join(containers[:2])} +{len(containers) - 2}"
+    return f"{timing}; {container_scope}"
 
 
 def configure_schedule(settings: dict[str, Any], backup_dir: Path) -> dict[str, Any]:
@@ -1202,15 +1248,63 @@ def configure_schedule(settings: dict[str, Any], backup_dir: Path) -> dict[str, 
         "frequency": frequency,
         "time": time_value,
         "weekday": weekday,
+        "containers": candidate["schedule"].get("containers", []),
     }
     print(f"Будет запускаться: {schedule_label(candidate['schedule'])}")
-    print("DBU будет бэкапить ВСЕ контейнеры, останавливая запущенные на время снимка.")
+    print("Запущенные выбранные контейнеры будут остановлены на время снимка и затем перезапущены.")
     print(f"Просроченные копии будут удаляться через {candidate['retention_days']} дней.")
     if not confirm("Установить это расписание в crontab?", assume_yes=False):
         return settings
     ensure_backup_dir(backup_dir)
     update_settings(candidate, sync_cron=True)
     print("Расписание сохранено в crontab")
+    pause()
+    return candidate
+
+
+def configure_scheduled_containers(
+    settings: dict[str, Any], backup_dir: Path
+) -> dict[str, Any]:
+    names = list_container_names()
+    if not names:
+        raise DBUError("Docker-контейнеры не найдены")
+    saved_names = settings["schedule"].get("containers", [])
+    if saved_names:
+        selected_names = set(saved_names)
+        initial = [index for index, name in enumerate(names) if name in selected_names]
+        missing = sorted(selected_names - set(names))
+        if missing:
+            print("Не найдены сохранённые контейнеры: " + ", ".join(missing))
+    else:
+        initial = list(range(len(names)))
+
+    selected = choose_multiple(
+        "Контейнеры для расписания",
+        names,
+        initial_selected=initial,
+    )
+    if not selected:
+        print("Выбор отменён: для расписания нужен хотя бы один контейнер")
+        pause()
+        return settings
+
+    selected_names = [names[index] for index in selected]
+    container_scope = [] if len(selected_names) == len(names) else selected_names
+    candidate = copy.deepcopy(settings)
+    candidate["backup_dir"] = str(backup_dir.expanduser().resolve())
+    candidate["schedule"]["containers"] = container_scope
+    if candidate["schedule"]["enabled"]:
+        summary = "все контейнеры" if not container_scope else ", ".join(container_scope)
+        if not confirm(
+            f"Обновить расписание: теперь будут копироваться {summary}?",
+            assume_yes=False,
+        ):
+            return settings
+    update_settings(candidate, sync_cron=candidate["schedule"]["enabled"])
+    if container_scope:
+        print("Для расписания выбраны: " + ", ".join(container_scope))
+    else:
+        print("Для расписания выбраны все контейнеры")
     pause()
     return candidate
 
@@ -1224,11 +1318,12 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
             [
                 f"Выбрать каталог копий ({backup_dir})",
                 f"Расписание: {schedule_label(settings['schedule'])}",
+                f"Контейнеры расписания: {schedule_label(settings['schedule']).split('; ', 1)[1]}",
                 f"Срок хранения: {settings['retention_days']} дней",
                 "Назад",
             ],
         )
-        if choice is None or choice == 3:
+        if choice is None or choice == 4:
             return backup_dir
 
         if choice == 0:
@@ -1252,6 +1347,8 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
         elif choice == 1:
             settings = configure_schedule(settings, backup_dir)
         elif choice == 2:
+            settings = configure_scheduled_containers(settings, backup_dir)
+        elif choice == 3:
             current_days = settings["retention_days"]
             value = input(f"Хранить архивы (дней) [{current_days}]: ").strip()
             days = current_days if not value else int(value)
