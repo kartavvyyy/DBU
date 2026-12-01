@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import shlex
+import signal
 import shutil
 import subprocess
 import sys
@@ -598,9 +599,17 @@ def stop_containers(inspects: dict[str, dict[str, Any]], timeout: int) -> list[s
             if not (inspect.get("State") or {}).get("Running"):
                 continue
             log(f"Останавливаю {name} для согласованного снимка")
-            run_command(["docker", "container", "stop", "-t", str(timeout), name])
             stopped.append(name)
-    except DBUError:
+            try:
+                run_command(["docker", "container", "stop", "-t", str(timeout), name])
+            except BaseException:
+                try:
+                    if (docker_inspect(name).get("State") or {}).get("Running"):
+                        stopped.remove(name)
+                except DBUError:
+                    pass
+                raise
+    except BaseException:
         restart_containers(stopped)
         raise
     return stopped
@@ -639,6 +648,15 @@ def run_streaming_command(
                 shutil.copyfileobj(source, process.stdin, length=1024 * 1024)
                 process.stdin.close()
             return_code = process.wait()
+        except KeyboardInterrupt:
+            if process.poll() is None:
+                try:
+                    process.send_signal(signal.SIGINT)
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
         except (BrokenPipeError, OSError):
             process.kill()
             process.wait()
@@ -1125,8 +1143,8 @@ def restore_backup(
     operation_failed = False
     try:
         if running:
-            run_command(["docker", "container", "stop", "-t", "30", target])
-            stopped.append(target)
+            assert target_inspect is not None
+            stopped = stop_containers({target: target_inspect}, timeout=30)
 
         with tarfile.open(archive_path, mode="r:") as outer:
             members = _archive_members(outer)
@@ -2091,6 +2109,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (DBUError, OSError, ValueError) as exc:
         print(f"DBU: ошибка: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("\nРабота завершена принудительно (Ctrl+C).", file=sys.stderr)
+        return 130
 
 if __name__ == "__main__":
     raise SystemExit(main())

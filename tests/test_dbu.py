@@ -5,6 +5,8 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -179,6 +181,16 @@ class ArchiveVerificationTests(unittest.TestCase):
 
 
 class SettingsAndScheduleTests(unittest.TestCase):
+    def test_ctrl_c_exits_cleanly_without_traceback(self) -> None:
+        stderr = StringIO()
+        with patch("dbu.load_settings", return_value=dbu.default_settings()):
+            with patch("dbu.menu", side_effect=KeyboardInterrupt):
+                with redirect_stderr(stderr):
+                    result = dbu.main(["menu"])
+        self.assertEqual(result, 130)
+        self.assertIn("Работа завершена принудительно", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_age_recipient_is_validated(self) -> None:
         self.assertEqual(dbu.validate_age_recipient("age1examplepublicrecipient"), "age1examplepublicrecipient")
         with self.assertRaises(dbu.DBUError):
