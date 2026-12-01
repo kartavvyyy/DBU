@@ -23,10 +23,10 @@ DBU — локальная утилита резервного копирова�
 
 ## Установка
 
-Требуются Python 3.11+, Docker CLI и GitHub CLI с доступом к приватному репозиторию. Установка в профиль пользователя:
+Требуются Python 3.11+, Docker CLI и `curl`. Установка в профиль пользователя:
 
 ```bash
-gh api repos/kartavvyyy/DBU/contents/install.sh -H 'Accept: application/vnd.github.raw' | bash
+curl -fsSL https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh | bash
 ```
 
 После установки запуск `dbu` без аргументов открывает меню. Установщик скачивает файлы из GitHub и, если Docker daemon доступен, собирает helper image. Для системной установки используйте ту же команду с окончанием `| sudo bash -s -- --system`. Для системной установки обновление и удаление выполняйте через `sudo`:
