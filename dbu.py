@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gzip
 import hashlib
 import json
 import os
@@ -222,6 +223,7 @@ def default_settings() -> dict[str, Any]:
             "profile": "",
             "region": "",
         },
+        "database_presets": {},
     }
 
 
@@ -241,6 +243,7 @@ def load_settings() -> dict[str, Any]:
     schedule = loaded.get("schedule", settings["schedule"])
     encryption = loaded.get("encryption", settings["encryption"])
     s3 = loaded.get("s3", settings["s3"])
+    database_presets = loaded.get("database_presets", settings["database_presets"])
     if not isinstance(backup_dir, str) or not backup_dir.strip():
         raise DBUError("В настройках DBU неверно задан backup_dir")
     if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 1:
@@ -251,6 +254,8 @@ def load_settings() -> dict[str, Any]:
         raise DBUError("В настройках DBU неверно задан encryption")
     if not isinstance(s3, dict):
         raise DBUError("В настройках DBU неверно задан s3")
+    if not isinstance(database_presets, dict):
+        raise DBUError("В настройках DBU неверно задан database_presets")
 
     merged_schedule = {**settings["schedule"], **schedule}
     if not isinstance(merged_schedule["enabled"], bool):
@@ -300,11 +305,22 @@ def load_settings() -> dict[str, Any]:
     if merged_s3["endpoint_url"]:
         merged_s3["endpoint_url"] = validate_s3_endpoint(merged_s3["endpoint_url"])
 
+    normalized_presets: dict[str, dict[str, str]] = {}
+    for container_name, preset in database_presets.items():
+        if not isinstance(container_name, str) or not container_name.strip() or not isinstance(preset, dict):
+            raise DBUError("Некорректная запись database_presets")
+        engine = preset.get("engine")
+        username = preset.get("username", "")
+        if not isinstance(engine, str) or engine not in {"postgresql", "mysql"} or not isinstance(username, str):
+            raise DBUError(f"Некорректный preset базы данных для {container_name}")
+        normalized_presets[container_name] = {"engine": engine, "username": username}
+
     settings["backup_dir"] = backup_dir
     settings["retention_days"] = retention_days
     settings["schedule"] = merged_schedule
     settings["encryption"] = merged_encryption
     settings["s3"] = merged_s3
+    settings["database_presets"] = normalized_presets
     return settings
 
 
@@ -450,6 +466,117 @@ def upload_to_s3(path: Path, settings: dict[str, Any]) -> str:
     command = build_s3_upload_command(path, settings)
     run_command(command)
     return command[4]
+
+
+def build_database_dump_command(
+    container: str, preset: dict[str, str]
+) -> list[str]:
+    engine = preset["engine"]
+    username = preset.get("username", "").strip()
+    if engine == "postgresql":
+        return [
+            "docker",
+            "exec",
+            container,
+            "pg_dumpall",
+            "--clean",
+            "--if-exists",
+            "--username",
+            username or "postgres",
+        ]
+    if engine == "mysql":
+        return [
+            "docker",
+            "exec",
+            "-e",
+            f"DBU_MYSQL_USER={username or 'root'}",
+            container,
+            "sh",
+            "-c",
+            'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-${MYSQL_PASSWORD:-}}" '
+            'exec mysqldump --all-databases --single-transaction --routines --events '
+            '--triggers --user="${DBU_MYSQL_USER}"',
+        ]
+    raise DBUError(f"Неизвестный DB engine: {engine}")
+
+
+def create_database_dump(container: str, preset: dict[str, str], output: Path) -> None:
+    command = build_database_dump_command(container, preset)
+    with tempfile.TemporaryFile() as error_file:
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=error_file,
+            )
+        except FileNotFoundError as exc:
+            raise DBUError("Команда docker не найдена") from exc
+
+        try:
+            assert process.stdout is not None
+            with process.stdout, gzip.open(output, "wb", compresslevel=6) as compressed:
+                shutil.copyfileobj(process.stdout, compressed, length=1024 * 1024)
+            return_code = process.wait()
+        except KeyboardInterrupt:
+            if process.poll() is None:
+                try:
+                    process.send_signal(signal.SIGINT)
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            output.unlink(missing_ok=True)
+            raise
+        if return_code:
+            error_file.seek(0)
+            detail = error_file.read().decode("utf-8", errors="replace").strip()
+            output.unlink(missing_ok=True)
+            raise DBUError(
+                f"Логический дамп {preset['engine']} из {container} не удался: "
+                f"{detail or f'exit code {return_code}'}"
+            )
+        if output.stat().st_size <= 20:
+            output.unlink(missing_ok=True)
+            raise DBUError(f"Логический дамп из {container} пуст")
+
+
+def restore_database_dump(container: str, dump: dict[str, Any], compressed_sql: BinaryIO) -> None:
+    engine = dump.get("engine")
+    username = str(dump.get("username") or ("postgres" if engine == "postgresql" else "root"))
+    if engine == "postgresql":
+        command = [
+            "docker",
+            "exec",
+            "-i",
+            "-e",
+            f"DBU_PG_USER={username}",
+            container,
+            "sh",
+            "-c",
+            'PGPASSWORD="${POSTGRES_PASSWORD:-}" exec psql --username "${DBU_PG_USER}" '
+            "--dbname postgres --set ON_ERROR_STOP=on",
+        ]
+    elif engine == "mysql":
+        command = [
+            "docker",
+            "exec",
+            "-i",
+            "-e",
+            f"DBU_MYSQL_USER={username}",
+            container,
+            "sh",
+            "-c",
+            'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-${MYSQL_PASSWORD:-}}" '
+            'exec mysql --user="${DBU_MYSQL_USER}"',
+        ]
+    else:
+        raise DBUError(f"Неизвестный DB engine в архиве: {engine}")
+    try:
+        with gzip.GzipFile(fileobj=compressed_sql, mode="rb") as sql_stream:
+            run_streaming_command(command, source=sql_stream)
+    except (OSError, EOFError) as exc:
+        raise DBUError(f"Не удалось прочитать gzip logical dump: {exc}") from exc
 
 
 def replace_cron_block(current: str, managed_lines: Sequence[str]) -> str:
@@ -797,7 +924,22 @@ def create_backup(
     encrypted_temporary: Path | None = (
         backup_dir / f".{output.name}.part" if encryption["enabled"] else None
     )
+    database_stage = Path(tempfile.mkdtemp(prefix=".dbu-database-", dir=backup_dir))
+    database_dumps: dict[str, Path] = {}
     try:
+        for name, inspect in inspects.items():
+            preset = settings["database_presets"].get(name)
+            if not preset:
+                continue
+            if not (inspect.get("State") or {}).get("Running"):
+                raise DBUError(
+                    f"Для logical dump {preset['engine']} контейнер {name} должен быть запущен"
+                )
+            dump_path = database_stage / f"{safe_component(name)}.sql.gz"
+            log(f"Создаю logical dump {preset['engine']} для {name}")
+            create_database_dump(name, preset, dump_path)
+            database_dumps[name] = dump_path
+
         stopped = stop_containers(inspects, timeout)
         with tempfile.TemporaryDirectory(prefix=".dbu-stage-", dir=backup_dir) as temp:
             stage = Path(temp)
@@ -827,6 +969,18 @@ def create_backup(
                         f"Пропущено виртуальных/неподдерживаемых mounts: "
                         f"{persistent_mount_count - len(mounts)}"
                     )
+                database_dump_record: dict[str, str] | None = None
+                if name in database_dumps:
+                    database_relative = f"containers/{slug}/database.sql.gz"
+                    database_path = stage / database_relative
+                    shutil.copyfile(database_dumps[name], database_path)
+                    database_path.chmod(0o600)
+                    checksums[database_relative] = file_hash(database_path)
+                    database_dump_record = {
+                        "engine": settings["database_presets"][name]["engine"],
+                        "username": settings["database_presets"][name]["username"],
+                        "archive": database_relative,
+                    }
                 for index, mount in enumerate(mounts):
                     archive_name = f"mount-{index:03d}.tar"
                     mount_path = mounts_dir / archive_name
@@ -854,6 +1008,7 @@ def create_backup(
                         "image_ref": image_ref,
                         "image_archive": image_relative,
                         "mounts": mount_records,
+                        "database_dump": database_dump_record,
                     }
                 )
 
@@ -875,6 +1030,7 @@ def create_backup(
                     "inspect.json and image metadata may contain credentials and secrets.",
                     "tmpfs and other non-persistent mounts are not included.",
                     "bind mounts under proc, sys, dev, or run are excluded; tar does not cross device boundaries.",
+                    "configured PostgreSQL/MySQL logical dumps are stored as gzip-compressed SQL files.",
                 ],
             }
             manifest_path = stage / "manifest.json"
@@ -909,6 +1065,7 @@ def create_backup(
             encrypted_temporary.unlink(missing_ok=True)
         raise
     finally:
+        shutil.rmtree(database_stage, ignore_errors=True)
         failed_restarts = restart_containers(stopped)
         if failed_restarts:
             message = "Не удалось автоматически запустить: " + ", ".join(failed_restarts)
@@ -1008,8 +1165,22 @@ def verify_archive(
                         raise DBUError(f"Не удалось прочитать снимок {mount_name}")
                     with nested:
                         validate_data_tar(nested)
+                database_dump = container.get("database_dump")
+                if database_dump:
+                    dump_name = (
+                        f"{root}/{safe_archive_path(database_dump['archive']).as_posix()}"
+                    )
+                    dump_member = members.get(dump_name)
+                    if dump_member is None or not dump_member.isfile():
+                        raise DBUError(f"Логический DB dump отсутствует: {dump_name}")
+                    compressed = archive.extractfile(dump_member)
+                    if compressed is None:
+                        raise DBUError(f"Не удалось прочитать logical dump: {dump_name}")
+                    with compressed, gzip.GzipFile(fileobj=compressed, mode="rb") as sql_stream:
+                        while sql_stream.read(1024 * 1024):
+                            pass
             return manifest
-    except (tarfile.TarError, OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+    except (tarfile.TarError, OSError, EOFError, json.JSONDecodeError, KeyError, TypeError) as exc:
         if isinstance(exc, DBUError):
             raise
         raise DBUError(f"Не удалось проверить архив {path}: {exc}") from exc
@@ -1107,6 +1278,10 @@ def restore_backup(
     target = target_name or record["name"]
     restore_data = scope in {"all", "data"}
     restore_image = scope in {"all", "image"}
+    restore_database = scope == "database"
+    database_dump = record.get("database_dump")
+    if restore_database and not database_dump:
+        raise DBUError(f"В архиве для {record['name']} нет логического DB dump")
     ensure_backup_dir(backup_dir)
     if restore_data and record.get("mounts"):
         ensure_helper_image()
@@ -1114,20 +1289,25 @@ def restore_backup(
     matched_mounts: list[tuple[dict[str, Any], dict[str, Any]]] = []
     running = False
 
-    if restore_data and record.get("mounts"):
+    if (restore_data and record.get("mounts")) or restore_database:
         target_inspect = docker_inspect(target)
-        target_mounts = {
-            item.get("Destination"): item for item in persistent_mounts(target_inspect)
-        }
-        for saved_mount in record["mounts"]:
-            target_mount = target_mounts.get(saved_mount.get("destination"))
-            if target_mount is None:
-                raise DBUError(
-                    f"У целевого контейнера {target} нет mount {saved_mount.get('destination')}; "
-                    "сначала создайте его с исходной конфигурацией"
-                )
-            matched_mounts.append((saved_mount, target_mount))
+        if restore_data and record.get("mounts"):
+            target_mounts = {
+                item.get("Destination"): item for item in persistent_mounts(target_inspect)
+            }
+            for saved_mount in record["mounts"]:
+                target_mount = target_mounts.get(saved_mount.get("destination"))
+                if target_mount is None:
+                    raise DBUError(
+                        f"У целевого контейнера {target} нет mount {saved_mount.get('destination')}; "
+                        "сначала создайте его с исходной конфигурацией"
+                    )
+                matched_mounts.append((saved_mount, target_mount))
         running = bool((target_inspect.get("State") or {}).get("Running"))
+        if restore_database and not running:
+            raise DBUError(
+                f"Для импорта logical dump целевой контейнер {target} должен быть запущен"
+            )
 
     actions: list[str] = []
     if restore_data:
@@ -1136,13 +1316,15 @@ def restore_backup(
             actions.append(f"остановлен и затем запущен {target}")
     if restore_image and record.get("image_archive"):
         actions.append("загружен snapshot-образ")
+    if restore_database:
+        actions.append(f"импортирован {database_dump['engine']} dump в {target} (данные БД будут заменены)")
     if not confirm("Будут выполнены действия: " + "; ".join(actions) + ". Продолжить?", assume_yes=assume_yes):
         raise DBUError("Восстановление отменено")
 
     stopped: list[str] = []
     operation_failed = False
     try:
-        if running:
+        if running and restore_data:
             assert target_inspect is not None
             stopped = stop_containers({target: target_inspect}, timeout=30)
 
@@ -1220,6 +1402,14 @@ def restore_backup(
                                     f"{target_mount['destination']}: {rollback_error}"
                                 )
                         raise
+            if restore_database:
+                member_name = f"{root}/{safe_archive_path(database_dump['archive']).as_posix()}"
+                compressed = outer.extractfile(members[member_name])
+                if compressed is None:
+                    raise DBUError("Не удалось прочитать logical DB dump")
+                log(f"Импортирую {database_dump['engine']} dump в {target}")
+                with compressed:
+                    restore_database_dump(target, database_dump, compressed)
     except BaseException:
         operation_failed = True
         raise
@@ -1683,6 +1873,80 @@ def configure_s3(settings: dict[str, Any]) -> dict[str, Any]:
     return candidate
 
 
+def container_environment(inspect: dict[str, Any], key: str) -> str:
+    for item in (inspect.get("Config") or {}).get("Env") or []:
+        name, separator, value = str(item).partition("=")
+        if separator and name == key:
+            return value
+    return ""
+
+
+def configure_database_presets(settings: dict[str, Any]) -> dict[str, Any]:
+    presets = copy.deepcopy(settings["database_presets"])
+    choice = choose_menu(
+        "Логические дампы БД",
+        [
+            "Добавить/изменить DB preset",
+            "Удалить DB preset",
+            "Назад",
+        ],
+    )
+    if choice is None or choice == 2:
+        return settings
+
+    candidate = copy.deepcopy(settings)
+    if choice == 1:
+        names = sorted(presets)
+        if not names:
+            print("DB presets ещё не настроены")
+            pause()
+            return settings
+        selected = choose_menu("Выберите preset для удаления", names + ["Назад"])
+        if selected is None or selected == len(names):
+            return settings
+        presets.pop(names[selected], None)
+        candidate["database_presets"] = presets
+        update_settings(candidate, sync_cron=False)
+        print(f"DB preset удалён: {names[selected]}")
+        pause()
+        return candidate
+
+    containers = list_container_names()
+    if not containers:
+        raise DBUError("Docker-контейнеры не найдены")
+    selected = choose_menu("Выберите контейнер базы данных", containers + ["Назад"])
+    if selected is None or selected == len(containers):
+        return settings
+    container_name = containers[selected]
+    engine_index = choose_menu("Тип базы данных", ["PostgreSQL", "MySQL / MariaDB", "Назад"])
+    if engine_index is None or engine_index == 2:
+        return settings
+
+    inspect = docker_inspect(container_name)
+    if engine_index == 0:
+        engine = "postgresql"
+        default_user = container_environment(inspect, "POSTGRES_USER") or "postgres"
+    else:
+        engine = "mysql"
+        default_user = (
+            container_environment(inspect, "MYSQL_ROOT_USER")
+            or container_environment(inspect, "MYSQL_USER")
+            or "root"
+        )
+    username = input(f"Пользователь БД [{default_user}]: ").strip() or default_user
+    candidate["database_presets"][container_name] = {
+        "engine": engine,
+        "username": username,
+    }
+    update_settings(candidate, sync_cron=False)
+    print(
+        f"Для {container_name} настроен {engine} logical dump. "
+        "Пароль DBU не сохраняет; используется окружение контейнера."
+    )
+    pause()
+    return candidate
+
+
 def configure_storage_and_schedule(backup_dir: Path) -> Path:
     settings = load_settings()
     settings["backup_dir"] = str(backup_dir.expanduser().resolve())
@@ -1696,10 +1960,11 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
                 f"Срок хранения: {settings['retention_days']} дней",
                 f"S3 upload: {'включён' if settings['s3']['enabled'] else 'выключен'}",
                 f"Шифрование age: {'включено' if settings['encryption']['enabled'] else 'выключено'}",
+                f"DB logical dumps: {len(settings['database_presets'])} preset(s)",
                 "Назад",
             ],
         )
-        if choice is None or choice == 6:
+        if choice is None or choice == 7:
             return backup_dir
 
         if choice == 0:
@@ -1740,6 +2005,8 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
             settings = configure_s3(settings)
         elif choice == 5:
             settings = configure_encryption(settings)
+        elif choice == 6:
+            settings = configure_database_presets(settings)
 
 
 def pause() -> None:
@@ -1848,13 +2115,21 @@ def interactive_restore(backup_dir: Path) -> None:
         if record_index is None:
             return
     record = records[record_index]
-    scope_index = choose_menu(
-        f"Что восстановить для {record['name']}",
-        ["Данные mounts (с заменой содержимого)", "Только snapshot-образ", "Данные и snapshot-образ"],
-    )
+    scope_labels = [
+        "Данные mounts (с заменой содержимого)",
+        "Только snapshot-образ",
+        "Данные и snapshot-образ",
+    ]
+    scopes = ["data", "image", "all"]
+    if record.get("database_dump"):
+        scope_labels.append(
+            f"Logical dump {record['database_dump']['engine']} (перезапишет базы данных)"
+        )
+        scopes.append("database")
+    scope_index = choose_menu(f"Что восстановить для {record['name']}", scope_labels)
     if scope_index is None:
         return
-    scope = ("data", "image", "all")[scope_index]
+    scope = scopes[scope_index]
     target = input(f"Целевой контейнер [{record['name']}]: ").strip() or record["name"]
     restore_backup(
         archive_path,
@@ -2031,7 +2306,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("archive", type=Path)
     restore.add_argument("--container", help="имя контейнера из архива")
     restore.add_argument("--target", help="существующий целевой контейнер (по умолчанию исходное имя)")
-    restore.add_argument("--scope", choices=("all", "data", "image"), default="all")
+    restore.add_argument("--scope", choices=("all", "data", "image", "database"), default="all")
     restore.add_argument("--yes", action="store_true", help="подтвердить перезапись mount data")
     restore.add_argument("--identity", type=Path, help="путь к приватному age identity для .age архива")
 

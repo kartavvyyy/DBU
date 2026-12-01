@@ -1,4 +1,5 @@
 import hashlib
+import gzip
 import io
 import json
 import subprocess
@@ -302,6 +303,41 @@ class SettingsAndScheduleTests(unittest.TestCase):
     def test_s3_endpoint_rejects_embedded_credentials(self) -> None:
         with self.assertRaisesRegex(dbu.DBUError, "credentials"):
             dbu.validate_s3_endpoint("https://user:secret@s3.example.test")
+
+    def test_postgres_preset_uses_pg_dumpall(self) -> None:
+        command = dbu.build_database_dump_command(
+            "db-main", {"engine": "postgresql", "username": "dbuser"}
+        )
+        self.assertIn("pg_dumpall", command)
+        self.assertIn("dbuser", command)
+        self.assertIn("--clean", command)
+
+    def test_mysql_preset_reads_password_from_container_environment(self) -> None:
+        command = dbu.build_database_dump_command(
+            "db-main", {"engine": "mysql", "username": "root"}
+        )
+        self.assertIn("MYSQL_ROOT_PASSWORD", " ".join(command))
+        self.assertNotIn("MYSQL_ROOT_PASSWORD=", " ".join(command))
+        self.assertIn("mysqldump", " ".join(command))
+
+    @patch("dbu.run_streaming_command")
+    def test_database_restore_decompresses_dump_stream(self, run_streaming_command) -> None:
+        raw_dump = b"SELECT 1;\n"
+        compressed = io.BytesIO(gzip.compress(raw_dump))
+        received: list[bytes] = []
+
+        def capture(command, *, source=None) -> None:
+            self.assertIn("psql", command)
+            self.assertIsNotNone(source)
+            received.append(source.read())
+
+        run_streaming_command.side_effect = capture
+        dbu.restore_database_dump(
+            "db-main",
+            {"engine": "postgresql", "username": "dbuser"},
+            compressed,
+        )
+        self.assertEqual(received, [raw_dump])
 
 
 if __name__ == "__main__":
