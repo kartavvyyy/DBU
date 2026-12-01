@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,14 @@ DEFAULT_STATE_HOME = Path(
 BACKUP_DIR = Path(
     os.environ.get("DBU_BACKUP_DIR", str(DEFAULT_STATE_HOME / "dbu" / "backups"))
 ).expanduser()
+DEFAULT_CONFIG_HOME = Path(
+    os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+).expanduser()
+SETTINGS_FILE = Path(
+    os.environ.get("DBU_CONFIG_FILE", str(DEFAULT_CONFIG_HOME / "dbu" / "settings.json"))
+).expanduser()
+CRON_BEGIN = "# BEGIN DBU MANAGED"
+CRON_END = "# END DBU MANAGED"
 MOUNT_TARGET = "/dbu-data"
 
 
@@ -79,6 +89,16 @@ def safe_component(value: str) -> str:
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-") or "container"
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:10]
     return f"{base[:48]}-{digest}"
+
+
+def archive_name_label(names: Sequence[str]) -> str:
+    parts = [
+        (re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("._-") or "container")[:24]
+        for name in names
+    ]
+    if len(parts) > 3:
+        parts = [*parts[:3], f"plus-{len(parts) - 3}-more"]
+    return "-".join(parts) or "containers"
 
 
 def persistent_mounts(inspect: dict[str, Any]) -> list[dict[str, Any]]:
@@ -161,11 +181,212 @@ def sha256_stream(stream: BinaryIO) -> str:
 
 
 def ensure_backup_dir(path: Path) -> None:
+    created = not path.exists()
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if created:
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+
+
+def default_settings() -> dict[str, Any]:
+    return {
+        "backup_dir": str(BACKUP_DIR),
+        "retention_days": 7,
+        "schedule": {
+            "enabled": False,
+            "frequency": "daily",
+            "time": "03:00",
+            "weekday": 0,
+        },
+    }
+
+
+def load_settings() -> dict[str, Any]:
+    settings = default_settings()
+    if not SETTINGS_FILE.exists():
+        return settings
     try:
-        path.chmod(0o700)
-    except OSError:
-        pass
+        loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DBUError(f"Не удалось прочитать настройки {SETTINGS_FILE}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise DBUError(f"Некорректный формат настроек: {SETTINGS_FILE}")
+
+    backup_dir = loaded.get("backup_dir", settings["backup_dir"])
+    retention_days = loaded.get("retention_days", settings["retention_days"])
+    schedule = loaded.get("schedule", settings["schedule"])
+    if not isinstance(backup_dir, str) or not backup_dir.strip():
+        raise DBUError("В настройках DBU неверно задан backup_dir")
+    if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 1:
+        raise DBUError("В настройках DBU retention_days должен быть целым числом >= 1")
+    if not isinstance(schedule, dict):
+        raise DBUError("В настройках DBU неверно задан schedule")
+
+    merged_schedule = {**settings["schedule"], **schedule}
+    if not isinstance(merged_schedule["enabled"], bool):
+        raise DBUError("В настройках DBU schedule.enabled должен быть boolean")
+    if not isinstance(merged_schedule["frequency"], str) or merged_schedule["frequency"] not in {
+        "daily",
+        "weekly",
+    }:
+        raise DBUError("В настройках DBU frequency должна быть daily или weekly")
+    validate_schedule_time(str(merged_schedule["time"]))
+    if (
+        not isinstance(merged_schedule["weekday"], int)
+        or isinstance(merged_schedule["weekday"], bool)
+        or not 0 <= merged_schedule["weekday"] <= 6
+    ):
+        raise DBUError("В настройках DBU weekday должен быть числом от 0 до 6")
+
+    settings["backup_dir"] = backup_dir
+    settings["retention_days"] = retention_days
+    settings["schedule"] = merged_schedule
+    return settings
+
+
+def save_settings(settings: dict[str, Any]) -> None:
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if SETTINGS_FILE.parent.exists():
+        try:
+            SETTINGS_FILE.parent.chmod(0o700)
+        except OSError:
+            pass
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=".settings-",
+            suffix=".json",
+            dir=SETTINGS_FILE.parent,
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(settings, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        temporary.chmod(0o600)
+        os.replace(temporary, SETTINGS_FILE)
+    except OSError as exc:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise DBUError(f"Не удалось сохранить настройки DBU: {exc}") from exc
+
+
+def validate_schedule_time(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", value)
+    if not match:
+        raise DBUError("Введите время в формате HH:MM, например 03:30")
+    return int(match.group(1)), int(match.group(2))
+
+
+def replace_cron_block(current: str, managed_lines: Sequence[str]) -> str:
+    output: list[str] = []
+    inside = False
+    saw_begin = False
+    saw_end = False
+    for line in current.splitlines():
+        if line == CRON_BEGIN:
+            if inside:
+                raise DBUError("Повреждён DBU-блок в crontab: повторный BEGIN")
+            inside = True
+            saw_begin = True
+            continue
+        if line == CRON_END:
+            if not inside:
+                raise DBUError("Повреждён DBU-блок в crontab: END без BEGIN")
+            inside = False
+            saw_end = True
+            if output and not output[-1].strip():
+                output.pop()
+            continue
+        if not inside:
+            output.append(line)
+    if inside or saw_begin != saw_end:
+        raise DBUError("Повреждён DBU-блок в crontab; ручные записи не изменены")
+    if not saw_begin and not managed_lines:
+        return current
+
+    if managed_lines:
+        while output and not output[-1].strip():
+            output.pop()
+        if output:
+            output.append("")
+        output.extend([CRON_BEGIN, *managed_lines, CRON_END])
+        return "\n".join(output) + "\n"
+    updated = "\n".join(output)
+    if current.endswith(("\n", "\r")) and updated:
+        updated += "\n"
+    return updated
+
+
+def schedule_cron_lines(
+    settings: dict[str, Any], *, python_path: str | None = None, script_path: str | None = None
+) -> list[str]:
+    schedule = settings["schedule"]
+    if not schedule["enabled"]:
+        return []
+    hour, minute = validate_schedule_time(schedule["time"])
+    frequency = schedule["frequency"]
+    if frequency == "daily":
+        day_of_week = "*"
+    elif frequency == "weekly":
+        day_of_week = str((schedule["weekday"] + 1) % 7)
+    else:
+        raise DBUError("Неподдерживаемая частота расписания")
+
+    backup_dir = Path(settings["backup_dir"]).expanduser().resolve()
+    quoted_dir = shlex.quote(str(backup_dir))
+    executable = shlex.quote(python_path or sys.executable)
+    script = shlex.quote(script_path or str(Path(__file__).resolve()))
+    log_path = shlex.quote(str(backup_dir / "dbu-cron.log"))
+    backup_command = (
+        f"{executable} {script} --backup-dir {quoted_dir} backup --all --yes"
+    )
+    retention_command = (
+        f"{executable} {script} --backup-dir {quoted_dir} "
+        f"prune --keep-days {settings['retention_days']} --yes"
+    )
+    cron_path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    prune_minutes = (hour * 60 + minute + 10) % (24 * 60)
+    prune_hour, prune_minute = divmod(prune_minutes, 60)
+    return [
+        f"{minute} {hour} * * {day_of_week} {cron_path} {backup_command} >> {log_path} 2>&1",
+        f"{prune_minute} {prune_hour} * * * {cron_path} {retention_command} >> {log_path} 2>&1",
+    ]
+
+
+def apply_crontab(settings: dict[str, Any]) -> None:
+    if shutil.which("crontab") is None:
+        raise DBUError("Команда crontab не найдена. Установите cron/cronie и повторите настройку.")
+    existing = run_command(["crontab", "-l"], check=False)
+    current = existing.stdout.decode("utf-8", errors="replace")
+    if existing.returncode:
+        detail = existing.stderr.decode("utf-8", errors="replace").strip()
+        if "no crontab" not in detail.lower():
+            raise DBUError(detail or "Не удалось прочитать текущий crontab")
+        current = ""
+    block = schedule_cron_lines(settings)
+    updated = replace_cron_block(current, block)
+    if updated == current:
+        return
+    result = run_command(["crontab", "-"], check=False, input_data=updated.encode("utf-8"))
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise DBUError(detail or "Не удалось обновить crontab")
+
+
+def update_settings(settings: dict[str, Any], *, sync_cron: bool) -> None:
+    previous = load_settings()
+    save_settings(settings)
+    if not sync_cron:
+        return
+    try:
+        apply_crontab(settings)
+    except DBUError:
+        save_settings(previous)
+        raise
 
 
 def ensure_docker() -> None:
@@ -326,10 +547,11 @@ def create_backup(
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%S") + f"{now.microsecond:06d}Z"
     backup_id = stamp
-    output = backup_dir / f"{BACKUP_PREFIX}{stamp}.tar"
+    archive_label = archive_name_label(unique_names)
+    output = backup_dir / f"{BACKUP_PREFIX}{stamp}-{archive_label}.tar"
     suffix = 1
     while output.exists():
-        output = backup_dir / f"{BACKUP_PREFIX}{stamp}-{suffix}.tar"
+        output = backup_dir / f"{BACKUP_PREFIX}{stamp}-{archive_label}-{suffix}.tar"
         suffix += 1
 
     temporary_archive: Path | None = None
@@ -747,19 +969,24 @@ def prune_backups(backup_dir: Path, keep_days: int, *, assume_yes: bool) -> None
 def _render_tui(title: str, options: Sequence[str], selected: int, marked: set[int] | None = None) -> None:
     cyan, green, bold, dim, reset = "\033[36m", "\033[32m", "\033[1m", "\033[90m", "\033[0m"
     highlight, clear = "\033[42;97m", "\033[2J\033[H"
+    width = shutil.get_terminal_size((100, 24)).columns
+    max_label_width = max(16, width - 18)
     show_marks = marked is not None
     marked = marked or set()
     print(clear, end="")
     print(f"{cyan}{bold}◆ DBU  /  Docker Backup Util{reset}")
     print(f"{dim}{title}{reset}\n")
     for index, label in enumerate(options):
+        display_label = "".join(character if character.isprintable() else " " for character in label)
+        if len(display_label) > max_label_width:
+            display_label = display_label[: max_label_width - 1] + "…"
         cursor = f"{green}{bold}▸{reset}" if index == selected else " "
         checkbox = f"[{ 'x' if index in marked else ' ' }] " if show_marks else ""
         number = f"{index + 1:>2}."
         if index == selected:
-            print(f" {cursor} {highlight} {number} {checkbox}{label} {reset}")
+            print(f" {cursor} {highlight} {number} {checkbox}{display_label} {reset}")
         else:
-            print(f"   {number} {checkbox}{label}")
+            print(f"   {number} {checkbox}{display_label}")
     print(f"\n{dim}↑/↓ перемещение · Enter выбор · Esc назад{reset}")
     if show_marks:
         print(f"{dim}Пробел — отметить · A — выбрать всё · C — снять отметки{reset}")
@@ -896,6 +1123,148 @@ def choose_multiple(title: str, options: Sequence[str]) -> list[int]:
         sys.stdout.flush()
 
 
+def pick_backup_directory(initial: Path) -> Path | None:
+    current = initial.expanduser()
+    if not current.is_dir():
+        current = Path.home()
+    while True:
+        try:
+            children = sorted(
+                (path for path in current.iterdir() if path.is_dir() and not path.is_symlink()),
+                key=lambda path: path.name.casefold(),
+            )[:40]
+        except OSError as exc:
+            raise DBUError(f"Не удалось просмотреть {current}: {exc}") from exc
+        options = [
+            f"Выбрать этот каталог: {current}",
+            "Ввести путь вручную",
+            f"Перейти выше: {current.parent}",
+            *[f"[каталог] {path.name}/" for path in children],
+            "Отмена",
+        ]
+        choice = choose_menu("Выбор каталога для резервных копий", options)
+        if choice is None or choice == len(options) - 1:
+            return None
+        if choice == 0:
+            return current.resolve()
+        if choice == 1:
+            value = input(f"Путь [{current}]: ").strip()
+            return Path(value).expanduser().resolve() if value else current.resolve()
+        if choice == 2:
+            current = current.parent
+        else:
+            current = children[choice - 3]
+
+
+def schedule_label(schedule: dict[str, Any]) -> str:
+    if not schedule["enabled"]:
+        return "выключено"
+    if schedule["frequency"] == "daily":
+        return f"ежедневно в {schedule['time']}"
+    weekday_names = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+    return f"каждый {weekday_names[schedule['weekday']]} в {schedule['time']}"
+
+
+def configure_schedule(settings: dict[str, Any], backup_dir: Path) -> dict[str, Any]:
+    choice = choose_menu(
+        "Автоматический бэкап",
+        ["Ежедневно", "Еженедельно", "Отключить расписание", "Назад"],
+    )
+    if choice is None or choice == 3:
+        return settings
+
+    candidate = copy.deepcopy(settings)
+    if choice == 2:
+        candidate["schedule"]["enabled"] = False
+        update_settings(candidate, sync_cron=settings["schedule"]["enabled"])
+        print("Автоматическое выполнение отключено")
+        pause()
+        return candidate
+
+    frequency = "daily" if choice == 0 else "weekly"
+    weekday = 0
+    if frequency == "weekly":
+        weekday = choose_menu(
+            "День недели",
+            ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"],
+        )
+        if weekday is None:
+            return settings
+
+    default_time = candidate["schedule"].get("time", "03:00")
+    time_value = input(f"Время запуска по локальному времени сервера [{default_time}]: ").strip()
+    time_value = time_value or default_time
+    validate_schedule_time(time_value)
+
+    candidate["backup_dir"] = str(backup_dir.expanduser().resolve())
+    candidate["schedule"] = {
+        "enabled": True,
+        "frequency": frequency,
+        "time": time_value,
+        "weekday": weekday,
+    }
+    print(f"Будет запускаться: {schedule_label(candidate['schedule'])}")
+    print("DBU будет бэкапить ВСЕ контейнеры, останавливая запущенные на время снимка.")
+    print(f"Просроченные копии будут удаляться через {candidate['retention_days']} дней.")
+    if not confirm("Установить это расписание в crontab?", assume_yes=False):
+        return settings
+    ensure_backup_dir(backup_dir)
+    update_settings(candidate, sync_cron=True)
+    print("Расписание сохранено в crontab")
+    pause()
+    return candidate
+
+
+def configure_storage_and_schedule(backup_dir: Path) -> Path:
+    settings = load_settings()
+    settings["backup_dir"] = str(backup_dir.expanduser().resolve())
+    while True:
+        choice = choose_menu(
+            "Хранение и расписание",
+            [
+                f"Выбрать каталог копий ({backup_dir})",
+                f"Расписание: {schedule_label(settings['schedule'])}",
+                f"Срок хранения: {settings['retention_days']} дней",
+                "Назад",
+            ],
+        )
+        if choice is None or choice == 3:
+            return backup_dir
+
+        if choice == 0:
+            selected = pick_backup_directory(backup_dir)
+            if selected is None:
+                continue
+            if selected.exists() and not selected.is_dir():
+                raise DBUError(f"Это не каталог: {selected}")
+            if not selected.exists() and not confirm(
+                f"Создать каталог {selected}?", assume_yes=False
+            ):
+                continue
+            ensure_backup_dir(selected)
+            candidate = copy.deepcopy(settings)
+            candidate["backup_dir"] = str(selected)
+            update_settings(candidate, sync_cron=settings["schedule"]["enabled"])
+            settings = candidate
+            backup_dir = selected
+            print(f"Каталог резервных копий: {backup_dir}")
+            pause()
+        elif choice == 1:
+            settings = configure_schedule(settings, backup_dir)
+        elif choice == 2:
+            current_days = settings["retention_days"]
+            value = input(f"Хранить архивы (дней) [{current_days}]: ").strip()
+            days = current_days if not value else int(value)
+            if days < 1:
+                raise DBUError("Срок хранения должен быть не меньше одного дня")
+            candidate = copy.deepcopy(settings)
+            candidate["retention_days"] = days
+            update_settings(candidate, sync_cron=settings["schedule"]["enabled"])
+            settings = candidate
+            print(f"Срок хранения установлен: {days} дней")
+            pause()
+
+
 def pause() -> None:
     if sys.stdin.isatty():
         try:
@@ -923,6 +1292,46 @@ def interactive_backup(backup_dir: Path) -> None:
     pause()
 
 
+def backup_display_name(path: Path) -> str:
+    try:
+        with tarfile.open(path, mode="r:") as archive:
+            for member in archive:
+                if not member.isfile() or not member.name.endswith("/manifest.json"):
+                    continue
+                if member.size > 1024 * 1024:
+                    break
+                stream = archive.extractfile(member)
+                if stream is None:
+                    break
+                with stream:
+                    manifest = json.load(stream)
+                if not isinstance(manifest, dict):
+                    break
+                names = [
+                    str(item["name"])
+                    for item in manifest.get("containers", [])
+                    if isinstance(item, dict) and item.get("name")
+                ]
+                if names:
+                    timestamp = datetime.fromtimestamp(path.stat().st_mtime).astimezone().strftime(
+                        "%Y-%m-%d %H:%M"
+                    )
+                    container_names = ", ".join(names)
+                    return f"{timestamp} · {container_names}"
+                break
+    except (
+        OSError,
+        tarfile.TarError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ):
+        pass
+    return path.name
+
+
 def interactive_restore(backup_dir: Path) -> None:
     archives = sorted(
         backup_dir.glob(f"{BACKUP_PREFIX}*.tar"), key=lambda path: path.stat().st_mtime, reverse=True
@@ -931,7 +1340,10 @@ def interactive_restore(backup_dir: Path) -> None:
         print("Архивы DBU не найдены")
         pause()
         return
-    archive_index = choose_menu("Выберите резервную копию", [path.name for path in archives])
+    archive_index = choose_menu(
+        "Выберите резервную копию",
+        [backup_display_name(path) for path in archives],
+    )
     if archive_index is None:
         return
     archive_path = archives[archive_index]
@@ -1002,11 +1414,12 @@ def menu(backup_dir: Path) -> None:
                 "Проверить архив",
                 "Хранение и очистка старых архивов",
                 "Проверить Docker и настройки",
+                "Каталог копий и расписание",
                 "Обновить DBU с GitHub",
                 "Выход",
             ],
         )
-        if choice is None or choice == 7:
+        if choice is None or choice == 8:
             return
         try:
             if choice == 0:
@@ -1022,13 +1435,16 @@ def menu(backup_dir: Path) -> None:
                 print("Архив прошёл проверку")
                 pause()
             elif choice == 4:
-                days = int(input("Хранить дней [7]: ").strip() or "7")
+                retention_days = load_settings()["retention_days"]
+                days = int(input(f"Хранить дней [{retention_days}]: ").strip() or str(retention_days))
                 prune_backups(backup_dir, days, assume_yes=False)
                 pause()
             elif choice == 5:
                 doctor(backup_dir)
                 pause()
             elif choice == 6:
+                backup_dir = configure_storage_and_schedule(backup_dir)
+            elif choice == 7:
                 if confirm("Скачать и установить актуальную версию DBU с GitHub?", assume_yes=False):
                     manage_installation("update")
                     print("Обновление завершено. Перезапускаю меню...")
@@ -1046,8 +1462,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--backup-dir",
         type=Path,
-        default=BACKUP_DIR,
-        help="каталог для архивов (по умолчанию DBU_BACKUP_DIR или ./dbu-backups)",
+        default=None,
+        help="каталог для этой операции (по умолчанию используется настройка DBU)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1070,7 +1486,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--yes", action="store_true", help="подтвердить перезапись mount data")
 
     prune = subparsers.add_parser("prune", help="удалить архивы по сроку хранения")
-    prune.add_argument("--keep-days", type=int, default=7)
+    prune.add_argument("--keep-days", type=int, default=None)
     prune.add_argument("--yes", action="store_true", help="подтвердить удаление")
 
     subparsers.add_parser("doctor", help="проверить Docker и helper image")
@@ -1086,8 +1502,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not arguments:
         arguments = ["menu"]
     args = parser.parse_args(arguments)
-    backup_dir = args.backup_dir.expanduser()
     try:
+        settings = load_settings()
+        backup_dir = (
+            args.backup_dir.expanduser()
+            if args.backup_dir
+            else Path(settings["backup_dir"]).expanduser()
+        )
         if args.command == "backup":
             if args.timeout < 1:
                 raise DBUError("--timeout должен быть не меньше 1 секунды")
@@ -1119,7 +1540,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 assume_yes=args.yes,
             )
         elif args.command == "prune":
-            prune_backups(backup_dir, args.keep_days, assume_yes=args.yes)
+            keep_days = args.keep_days if args.keep_days is not None else settings["retention_days"]
+            prune_backups(backup_dir, keep_days, assume_yes=args.yes)
         elif args.command == "doctor":
             doctor(backup_dir)
         elif args.command == "menu":

@@ -19,6 +19,16 @@ class SafeComponentTests(unittest.TestCase):
     def test_different_names_do_not_collide(self) -> None:
         self.assertNotEqual(dbu.safe_component("api"), dbu.safe_component("api/"))
 
+    def test_backup_filename_label_contains_container_names(self) -> None:
+        label = dbu.archive_name_label(["web", "postgres"])
+        self.assertIn("web", label)
+        self.assertIn("postgres", label)
+
+    def test_backup_filename_label_summarizes_long_container_lists(self) -> None:
+        label = dbu.archive_name_label(["one", "two", "three", "four", "five"])
+        self.assertIn("one", label)
+        self.assertIn("plus-2-more", label)
+
 
 class MountTests(unittest.TestCase):
     def test_persistent_mounts_include_bind_and_volume_only(self) -> None:
@@ -101,6 +111,80 @@ class ArchiveVerificationTests(unittest.TestCase):
             self._write_archive(path, tamper_hash=True)
             with self.assertRaises(dbu.DBUError):
                 dbu.verify_archive(path)
+
+    def test_restore_picker_label_includes_container_name(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "backup.tar"
+            self._write_archive(path)
+            label = dbu.backup_display_name(path)
+            self.assertIn("app", label)
+
+
+class SettingsAndScheduleTests(unittest.TestCase):
+    def test_schedule_time_is_validated(self) -> None:
+        self.assertEqual(dbu.validate_schedule_time("03:45"), (3, 45))
+        with self.assertRaises(dbu.DBUError):
+            dbu.validate_schedule_time("25:00")
+
+    def test_daily_cron_includes_backup_and_retention_jobs(self) -> None:
+        settings = dbu.default_settings()
+        settings["backup_dir"] = "/srv/dbu copies"
+        settings["retention_days"] = 14
+        settings["schedule"] = {
+            "enabled": True,
+            "frequency": "daily",
+            "time": "03:20",
+            "weekday": 0,
+        }
+        lines = dbu.schedule_cron_lines(
+            settings,
+            python_path="/usr/bin/python3",
+            script_path="/opt/dbu/dbu.py",
+        )
+        self.assertIn("20 3 * * *", lines[0])
+        self.assertIn("--backup-dir '/srv/dbu copies' backup --all --yes", lines[0])
+        self.assertIn("30 3 * * *", lines[1])
+        self.assertIn("--keep-days 14", lines[1])
+
+    def test_weekly_cron_maps_monday_to_cron_day_one(self) -> None:
+        settings = dbu.default_settings()
+        settings["schedule"] = {
+            "enabled": True,
+            "frequency": "weekly",
+            "time": "01:05",
+            "weekday": 0,
+        }
+        lines = dbu.schedule_cron_lines(settings)
+        self.assertIn("5 1 * * 1", lines[0])
+
+    def test_crontab_update_preserves_unmanaged_lines(self) -> None:
+        current = "@reboot /usr/local/bin/service\n"
+        managed = ["PATH=/usr/bin:/bin", "0 3 * * * command"]
+        updated = dbu.replace_cron_block(current, managed)
+        self.assertIn("@reboot /usr/local/bin/service", updated)
+        self.assertIn(dbu.CRON_BEGIN, updated)
+        self.assertIn(dbu.CRON_END, updated)
+        cleared = dbu.replace_cron_block(updated, [])
+        self.assertIn("@reboot /usr/local/bin/service", cleared)
+        self.assertNotIn(dbu.CRON_BEGIN, cleared)
+        self.assertEqual(cleared, current)
+
+    def test_crontab_update_rejects_malformed_managed_block(self) -> None:
+        with self.assertRaises(dbu.DBUError):
+            dbu.replace_cron_block(dbu.CRON_BEGIN + "\n0 3 * * * command\n", [])
+
+    def test_settings_are_saved_and_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_path = dbu.SETTINGS_FILE
+            try:
+                dbu.SETTINGS_FILE = Path(temp_dir) / "dbu" / "settings.json"
+                settings = dbu.default_settings()
+                settings["backup_dir"] = "/srv/dbu"
+                settings["retention_days"] = 21
+                dbu.save_settings(settings)
+                self.assertEqual(dbu.load_settings(), settings)
+            finally:
+                dbu.SETTINGS_FILE = original_path
 
 
 if __name__ == "__main__":
