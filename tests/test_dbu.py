@@ -79,7 +79,7 @@ class MountTests(unittest.TestCase):
             "source": "/opt/db.dev.local",
             "destination": "/etc/bind/db.dev.local",
         }
-        with self.assertRaisesRegex(dbu.DBUError, "контейнеры не остановлены"):
+        with self.assertRaisesRegex(dbu.DBUError, "Контейнеры не остановлены"):
             dbu.preflight_bind_mount("dns", mount)
 
 
