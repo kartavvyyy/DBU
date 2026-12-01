@@ -37,7 +37,7 @@ curl -fsSL https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh | ba
 curl -fsSL https://raw.githubusercontent.com/kartavvyyy/DBU/main/install.sh | sudo bash -s -- --system
 ```
 
-После установки запуск `dbu` без аргументов открывает меню. Установщик скачивает файлы из GitHub и, если Docker daemon доступен, собирает helper image. Для системной установки используйте ту же команду с окончанием `| sudo bash -s -- --system`. Для системной установки обновление и удаление выполняйте через `sudo`:
+После установки запуск `dbu` без аргументов открывает меню. В нём есть пункт обновления с GitHub; также доступны команды `dbu update` и `dbu remove`. Установщик скачивает файлы из GitHub и, если Docker daemon доступен, собирает helper image. Для системной установки используйте ту же команду с окончанием `| sudo bash -s -- --system`. Для системной установки обновление и удаление выполняйте через `sudo`:
 
 ```bash
 dbu update

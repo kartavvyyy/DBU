@@ -1002,10 +1002,11 @@ def menu(backup_dir: Path) -> None:
                 "Проверить архив",
                 "Хранение и очистка старых архивов",
                 "Проверить Docker и настройки",
+                "Обновить DBU с GitHub",
                 "Выход",
             ],
         )
-        if choice is None or choice == 6:
+        if choice is None or choice == 7:
             return
         try:
             if choice == 0:
@@ -1027,6 +1028,14 @@ def menu(backup_dir: Path) -> None:
             elif choice == 5:
                 doctor(backup_dir)
                 pause()
+            elif choice == 6:
+                if confirm("Скачать и установить актуальную версию DBU с GitHub?", assume_yes=False):
+                    manage_installation("update")
+                    print("Обновление завершено. Перезапускаю меню...")
+                    os.execv(
+                        sys.executable,
+                        [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+                    )
         except (DBUError, OSError, ValueError) as exc:
             print(f"DBU: ошибка: {exc}")
             pause()
