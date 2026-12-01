@@ -327,7 +327,7 @@ class SettingsAndScheduleTests(unittest.TestCase):
         received: list[bytes] = []
 
         def capture(command, *, source=None) -> None:
-            self.assertIn("psql", command)
+            self.assertIn("psql", " ".join(command))
             self.assertIsNotNone(source)
             received.append(source.read())
 
