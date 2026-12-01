@@ -522,6 +522,43 @@ def snapshot_mount(mount: dict[str, Any], output: Path) -> None:
         run_streaming_command(command, stdout=stream)
 
 
+def preflight_bind_mount(container: str, mount: dict[str, Any]) -> None:
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--mount",
+        mount_argument(mount, readonly=True),
+        "--entrypoint",
+        "/bin/sh",
+        HELPER_IMAGE,
+        "-c",
+        f"test -e {MOUNT_TARGET}",
+    ]
+    result = run_command(command, check=False)
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        if "bind source path does not exist" in detail.lower():
+            raise DBUError(
+                f"Bind source для {container}:{mount['destination']} отсутствует на Docker-хосте: "
+                f"{mount['source']}. Контейнеры не остановлены; восстановите путь и повторите бэкап."
+            )
+        raise DBUError(
+            f"Не удалось проверить bind mount {container}:{mount['destination']} "
+            f"({mount['source']}): {detail}"
+        )
+
+
+def preflight_bind_mounts(inspects: dict[str, dict[str, Any]]) -> None:
+    for container, inspect in inspects.items():
+        for mount in persistent_mounts(inspect):
+            if mount["type"] == "bind":
+                log(f"Проверяю bind mount {container}:{mount['destination']}")
+                preflight_bind_mount(container, mount)
+
+
 def commit_container(name: str, image_path: Path, backup_id: str, slug: str) -> str:
     image_ref = f"dbu-snapshot:{backup_id}-{slug[-10:]}"
     run_command(["docker", "container", "commit", name, image_ref])
@@ -553,6 +590,7 @@ def create_backup(
 
     unique_names = list(dict.fromkeys(names))
     inspects = {name: docker_inspect(name) for name in unique_names}
+    preflight_bind_mounts(inspects)
     running = [
         name for name, item in inspects.items() if (item.get("State") or {}).get("Running")
     ]

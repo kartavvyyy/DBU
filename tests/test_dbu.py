@@ -1,10 +1,12 @@
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import dbu
 
@@ -63,6 +65,22 @@ class MountTests(unittest.TestCase):
         result = dbu.persistent_mounts(inspect)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["source"], "/srv/app/procurement")
+
+    @patch("dbu.run_command")
+    def test_missing_bind_source_fails_before_backup_with_actionable_message(self, run_command) -> None:
+        run_command.return_value = subprocess.CompletedProcess(
+            args=[],
+            returncode=1,
+            stdout=b"",
+            stderr=b"invalid mount config: bind source path does not exist: /opt/db.dev.local",
+        )
+        mount = {
+            "type": "bind",
+            "source": "/opt/db.dev.local",
+            "destination": "/etc/bind/db.dev.local",
+        }
+        with self.assertRaisesRegex(dbu.DBUError, "контейнеры не остановлены"):
+            dbu.preflight_bind_mount("dns", mount)
 
 
 class ArchivePathTests(unittest.TestCase):
