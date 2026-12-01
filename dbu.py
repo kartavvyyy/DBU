@@ -19,6 +19,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Sequence
+from urllib.parse import urlparse
 
 
 FORMAT_VERSION = 1
@@ -212,6 +213,14 @@ def default_settings() -> dict[str, Any]:
             "containers": [],
         },
         "encryption": {"enabled": False, "recipient": ""},
+        "s3": {
+            "enabled": False,
+            "bucket": "",
+            "prefix": "dbu",
+            "endpoint_url": "",
+            "profile": "",
+            "region": "",
+        },
     }
 
 
@@ -230,6 +239,7 @@ def load_settings() -> dict[str, Any]:
     retention_days = loaded.get("retention_days", settings["retention_days"])
     schedule = loaded.get("schedule", settings["schedule"])
     encryption = loaded.get("encryption", settings["encryption"])
+    s3 = loaded.get("s3", settings["s3"])
     if not isinstance(backup_dir, str) or not backup_dir.strip():
         raise DBUError("В настройках DBU неверно задан backup_dir")
     if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 1:
@@ -238,6 +248,8 @@ def load_settings() -> dict[str, Any]:
         raise DBUError("В настройках DBU неверно задан schedule")
     if not isinstance(encryption, dict):
         raise DBUError("В настройках DBU неверно задан encryption")
+    if not isinstance(s3, dict):
+        raise DBUError("В настройках DBU неверно задан s3")
 
     merged_schedule = {**settings["schedule"], **schedule}
     if not isinstance(merged_schedule["enabled"], bool):
@@ -271,10 +283,27 @@ def load_settings() -> dict[str, Any]:
     elif merged_encryption["recipient"]:
         validate_age_recipient(merged_encryption["recipient"])
 
+    merged_s3 = {**settings["s3"], **s3}
+    if not isinstance(merged_s3["enabled"], bool):
+        raise DBUError("В настройках DBU s3.enabled должен быть boolean")
+    for field in ("bucket", "prefix", "endpoint_url", "profile", "region"):
+        if not isinstance(merged_s3[field], str):
+            raise DBUError(f"В настройках DBU s3.{field} должен быть строкой")
+    merged_s3["prefix"] = merged_s3["prefix"].strip("/")
+    if any(part == ".." for part in merged_s3["prefix"].split("/")):
+        raise DBUError("S3 prefix не может содержать сегмент '..'")
+    if merged_s3["bucket"]:
+        validate_s3_bucket(merged_s3["bucket"])
+    if merged_s3["enabled"] and not merged_s3["bucket"]:
+        raise DBUError("Для S3 загрузок укажите bucket в настройках DBU")
+    if merged_s3["endpoint_url"]:
+        merged_s3["endpoint_url"] = validate_s3_endpoint(merged_s3["endpoint_url"])
+
     settings["backup_dir"] = backup_dir
     settings["retention_days"] = retention_days
     settings["schedule"] = merged_schedule
     settings["encryption"] = merged_encryption
+    settings["s3"] = merged_s3
     return settings
 
 
@@ -318,6 +347,27 @@ def validate_age_recipient(value: str) -> str:
     if not re.fullmatch(r"age1[0-9a-z]+", recipient):
         raise DBUError("Некорректный age recipient; ожидается публичный ключ вида age1…")
     return recipient
+
+
+def validate_s3_bucket(value: str) -> str:
+    bucket = value.strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+        raise DBUError("Введите имя S3 bucket из 3–63 символов: строчные буквы, цифры, точка или дефис")
+    if ".." in bucket or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", bucket):
+        raise DBUError("Это имя не подходит для S3 bucket")
+    return bucket
+
+
+def validate_s3_endpoint(value: str) -> str:
+    endpoint = value.strip()
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise DBUError("S3 endpoint должен быть URL вида https://s3.example.com")
+    if parsed.username or parsed.password:
+        raise DBUError("Не помещайте credentials в endpoint URL; используйте AWS profile/env/role")
+    if parsed.query or parsed.fragment:
+        raise DBUError("S3 endpoint URL не должен содержать query или fragment")
+    return endpoint.rstrip("/")
 
 
 def require_age() -> None:
@@ -371,6 +421,34 @@ def age_decrypt(source: Path, destination: Path, identity: Path | None) -> None:
     )
     if not destination.is_file() or destination.stat().st_size == 0:
         raise DBUError("age не создал расшифрованный архив")
+
+
+def build_s3_upload_command(path: Path, settings: dict[str, Any]) -> list[str]:
+    bucket = validate_s3_bucket(settings["bucket"])
+    prefix = settings.get("prefix", "").strip("/")
+    if any(part == ".." for part in prefix.split("/")):
+        raise DBUError("S3 prefix не может содержать сегмент '..'")
+    key = f"{prefix}/{path.name}" if prefix else path.name
+    destination = f"s3://{bucket}/{key}"
+    command = ["aws", "s3", "cp", str(path), destination, "--only-show-errors", "--no-progress"]
+    endpoint = settings.get("endpoint_url", "").strip()
+    profile = settings.get("profile", "").strip()
+    region = settings.get("region", "").strip()
+    if endpoint:
+        command.extend(["--endpoint-url", endpoint])
+    if profile:
+        command.extend(["--profile", profile])
+    if region:
+        command.extend(["--region", region])
+    return command
+
+
+def upload_to_s3(path: Path, settings: dict[str, Any]) -> str:
+    if shutil.which("aws") is None:
+        raise DBUError("Для S3 загрузок нужна команда aws (AWS CLI v2)")
+    command = build_s3_upload_command(path, settings)
+    run_command(command)
+    return command[4]
 
 
 def replace_cron_block(current: str, managed_lines: Sequence[str]) -> str:
@@ -662,10 +740,14 @@ def create_backup(
     ensure_backup_dir(backup_dir)
     if not names:
         raise DBUError("Не выбраны контейнеры")
-    encryption = load_settings()["encryption"]
+    settings = load_settings()
+    encryption = settings["encryption"]
+    s3_settings = settings["s3"]
     recipient = validate_age_recipient(encryption["recipient"]) if encryption["enabled"] else ""
     if encryption["enabled"]:
         require_age()
+    if s3_settings["enabled"] and shutil.which("aws") is None:
+        raise DBUError("S3 uploads включены, но AWS CLI не найден; установите AWS CLI v2")
 
     unique_names = list(dict.fromkeys(names))
     inspects = {name: docker_inspect(name) for name in unique_names}
@@ -818,6 +900,14 @@ def create_backup(
                 raise DBUError(message)
 
     log(f"Бэкап создан: {output} ({output.stat().st_size} bytes)")
+    if s3_settings["enabled"]:
+        try:
+            destination = upload_to_s3(output, s3_settings)
+        except DBUError as exc:
+            raise DBUError(
+                f"Локальная копия сохранена ({output}), но отправка в S3 не удалась: {exc}"
+            ) from exc
+        log(f"Архив отправлен в {destination}")
     return output
 
 
@@ -1512,6 +1602,69 @@ def configure_encryption(settings: dict[str, Any]) -> dict[str, Any]:
     return candidate
 
 
+def configure_s3(settings: dict[str, Any]) -> dict[str, Any]:
+    current = settings["s3"]
+    state = "включено" if current["enabled"] else "выключено"
+    choice = choose_menu(
+        f"S3-копирование ({state})",
+        ["Настроить bucket/endpoint/profile", "Включить отправку новых архивов", "Отключить отправку", "Назад"],
+    )
+    if choice is None or choice == 3:
+        return settings
+
+    candidate = copy.deepcopy(settings)
+    if choice == 0:
+        bucket_input = input(f"S3 bucket [{current['bucket']}]: ").strip()
+        bucket = validate_s3_bucket(bucket_input or current["bucket"])
+        prefix_input = input(f"Prefix внутри bucket [{current['prefix']}]: ").strip()
+        prefix = current["prefix"] if not prefix_input else ("" if prefix_input == "-" else prefix_input.strip("/"))
+        if any(part == ".." for part in prefix.split("/")):
+            raise DBUError("S3 prefix не может содержать сегмент '..'")
+        endpoint_input = input(
+            f"S3 endpoint URL, пусто для AWS [{current['endpoint_url']}]: "
+        ).strip()
+        endpoint = current["endpoint_url"] if not endpoint_input else ("" if endpoint_input == "-" else endpoint_input)
+        if endpoint:
+            endpoint = validate_s3_endpoint(endpoint)
+        profile_input = input(f"AWS CLI profile [{current['profile']}]: ").strip()
+        profile = current["profile"] if not profile_input else ("" if profile_input == "-" else profile_input)
+        region_input = input(f"AWS region [{current['region']}]: ").strip()
+        region = current["region"] if not region_input else ("" if region_input == "-" else region_input)
+        candidate["s3"] = {
+            "enabled": current["enabled"],
+            "bucket": bucket,
+            "prefix": prefix,
+            "endpoint_url": endpoint,
+            "profile": profile,
+            "region": region,
+        }
+        update_settings(candidate, sync_cron=False)
+        print("S3 destination сохранён. Credentials DBU не хранит; используется AWS CLI profile/env/role.")
+        pause()
+        return candidate
+
+    if choice == 1:
+        bucket = validate_s3_bucket(current["bucket"])
+        if shutil.which("aws") is None:
+            raise DBUError("Установите AWS CLI v2 перед включением S3 загрузок")
+        if not confirm(
+            f"Загружать каждый новый архив в s3://{bucket}/{current['prefix']}?",
+            assume_yes=False,
+        ):
+            return settings
+        candidate["s3"]["enabled"] = True
+        update_settings(candidate, sync_cron=False)
+        print("S3 upload включён. Существующие архивы автоматически не загружаются.")
+        pause()
+        return candidate
+
+    candidate["s3"]["enabled"] = False
+    update_settings(candidate, sync_cron=False)
+    print("S3 upload отключён для новых архивов; remote objects не удалены.")
+    pause()
+    return candidate
+
+
 def configure_storage_and_schedule(backup_dir: Path) -> Path:
     settings = load_settings()
     settings["backup_dir"] = str(backup_dir.expanduser().resolve())
@@ -1523,11 +1676,12 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
                 f"Расписание: {schedule_label(settings['schedule'])}",
                 f"Контейнеры расписания: {schedule_label(settings['schedule']).split('; ', 1)[1]}",
                 f"Срок хранения: {settings['retention_days']} дней",
+                f"S3 upload: {'включён' if settings['s3']['enabled'] else 'выключен'}",
                 f"Шифрование age: {'включено' if settings['encryption']['enabled'] else 'выключено'}",
                 "Назад",
             ],
         )
-        if choice is None or choice == 5:
+        if choice is None or choice == 6:
             return backup_dir
 
         if choice == 0:
@@ -1565,6 +1719,8 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
             print(f"Срок хранения установлен: {days} дней")
             pause()
         elif choice == 4:
+            settings = configure_s3(settings)
+        elif choice == 5:
             settings = configure_encryption(settings)
 
 
@@ -1694,6 +1850,39 @@ def interactive_restore(backup_dir: Path) -> None:
     pause()
 
 
+def interactive_upload_to_s3(backup_dir: Path) -> None:
+    settings = load_settings()
+    s3_settings = settings["s3"]
+    if not s3_settings["enabled"]:
+        raise DBUError("Сначала настройте и включите S3 upload в разделе хранения")
+    archives = sorted(
+        {
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar"),
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar.age"),
+        },
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if not archives:
+        print("Локальные архивы DBU не найдены")
+        pause()
+        return
+    index = choose_menu("Выберите архив для отправки в S3", [backup_display_name(path) for path in archives])
+    if index is None:
+        return
+    archive = archives[index]
+    if settings["encryption"]["enabled"] and archive.suffix != ".age":
+        print("Внимание: выбран старый plaintext-архив; age включён только для новых копий.")
+        if not confirm("Отправить этот незашифрованный архив в S3?", assume_yes=False):
+            return
+    destination = build_s3_upload_command(archive, s3_settings)[4]
+    if not confirm(f"Загрузить {archive.name} в {destination}?", assume_yes=False):
+        return
+    uploaded_to = upload_to_s3(archive, s3_settings)
+    log(f"Архив отправлен в {uploaded_to}")
+    pause()
+
+
 def doctor(backup_dir: Path) -> None:
     ensure_docker()
     print("Docker daemon: доступен")
@@ -1734,11 +1923,12 @@ def menu(backup_dir: Path) -> None:
                 "Хранение и очистка старых архивов",
                 "Проверить Docker и настройки",
                 "Каталог копий и расписание",
+                "Отправить архив в S3",
                 "Обновить DBU с GitHub",
                 "Выход",
             ],
         )
-        if choice is None or choice == 8:
+        if choice is None or choice == 9:
             return
         try:
             if choice == 0:
@@ -1765,6 +1955,8 @@ def menu(backup_dir: Path) -> None:
             elif choice == 6:
                 backup_dir = configure_storage_and_schedule(backup_dir)
             elif choice == 7:
+                interactive_upload_to_s3(backup_dir)
+            elif choice == 8:
                 if confirm("Скачать и установить актуальную версию DBU с GitHub?", assume_yes=False):
                     manage_installation("update")
                     print("Обновление завершено. Перезапускаю меню...")

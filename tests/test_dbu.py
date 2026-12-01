@@ -255,6 +255,30 @@ class SettingsAndScheduleTests(unittest.TestCase):
             finally:
                 dbu.SETTINGS_FILE = original_path
 
+    def test_s3_upload_command_uses_cli_profile_without_embedding_credentials(self) -> None:
+        settings = {
+            "bucket": "backups-bucket",
+            "prefix": "dbu/nightly",
+            "endpoint_url": "https://s3.example.test",
+            "profile": "offsite",
+            "region": "us-east-1",
+        }
+        command = dbu.build_s3_upload_command(Path("backup.tar.age"), settings)
+        self.assertIn("s3://backups-bucket/dbu/nightly/backup.tar.age", command)
+        self.assertEqual(command[command.index("--profile") + 1], "offsite")
+        self.assertEqual(command[command.index("--region") + 1], "us-east-1")
+        self.assertEqual(command[command.index("--endpoint-url") + 1], "https://s3.example.test")
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", command)
+
+    def test_s3_prefix_rejects_parent_traversal(self) -> None:
+        settings = {"bucket": "backups-bucket", "prefix": "safe/../outside"}
+        with self.assertRaises(dbu.DBUError):
+            dbu.build_s3_upload_command(Path("backup.tar"), settings)
+
+    def test_s3_endpoint_rejects_embedded_credentials(self) -> None:
+        with self.assertRaisesRegex(dbu.DBUError, "credentials"):
+            dbu.validate_s3_endpoint("https://user:secret@s3.example.test")
+
 
 if __name__ == "__main__":
     unittest.main()
