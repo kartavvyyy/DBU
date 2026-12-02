@@ -499,5 +499,69 @@ class RestoreRehearsalTests(unittest.TestCase):
             self.assertIn("не совпадает", output.getvalue())
 
 
+class NotificationTests(unittest.TestCase):
+    def _settings(self, **notifications) -> dict:
+        settings = dbu.default_settings()
+        settings["notifications"].update(notifications)
+        return settings
+
+    def test_webhook_payload_is_slack_compatible(self) -> None:
+        payload = dbu.build_webhook_payload("backup_success", "ok")
+        self.assertEqual(payload["text"], "ok")
+        self.assertEqual(payload["content"], "ok")
+        self.assertEqual(payload["event"], "backup_success")
+
+    @patch("dbu.post_json")
+    @patch("dbu.load_settings")
+    def test_disabled_notifications_do_not_send(self, load_settings, post_json) -> None:
+        load_settings.return_value = self._settings(enabled=False)
+        self.assertFalse(dbu.send_notification("backup_failure", "boom"))
+        post_json.assert_not_called()
+
+    @patch("dbu.post_json")
+    @patch("dbu.notification_secret", return_value="https://hooks.example.test/x")
+    @patch("dbu.load_settings")
+    def test_failure_is_sent_when_enabled(self, load_settings, _secret, post_json) -> None:
+        load_settings.return_value = self._settings(enabled=True, channel="webhook")
+        self.assertTrue(dbu.send_notification("backup_failure", "boom"))
+        post_json.assert_called_once()
+        self.assertIn("hooks.example.test", post_json.call_args.args[0])
+
+    @patch("dbu.post_json")
+    @patch("dbu.notification_secret", return_value="https://hooks.example.test/x")
+    @patch("dbu.load_settings")
+    def test_success_is_optional(self, load_settings, _secret, post_json) -> None:
+        load_settings.return_value = self._settings(
+            enabled=True, on_success=False, channel="webhook"
+        )
+        dbu.notify_backup_result(True, "archive.tar")
+        post_json.assert_not_called()
+
+        load_settings.return_value = self._settings(
+            enabled=True, on_success=True, channel="webhook"
+        )
+        dbu.notify_backup_result(True, "archive.tar")
+        post_json.assert_called_once()
+
+    @patch("dbu.post_json", side_effect=dbu.DBUError("network down"))
+    @patch("dbu.notification_secret", return_value="https://hooks.example.test/x")
+    @patch("dbu.load_settings")
+    def test_notification_failure_never_raises(self, load_settings, _secret, _post) -> None:
+        load_settings.return_value = self._settings(enabled=True, channel="webhook")
+        self.assertFalse(dbu.send_notification("backup_failure", "boom"))
+
+    def test_secrets_file_is_private(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original = dbu.SECRETS_FILE
+            try:
+                dbu.SECRETS_FILE = Path(temp_dir) / "dbu" / "secrets.json"
+                dbu.save_secrets({"webhook_url": "https://hooks.example.test/x"})
+                mode = dbu.SECRETS_FILE.stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+                self.assertEqual(dbu.load_secrets()["webhook_url"], "https://hooks.example.test/x")
+            finally:
+                dbu.SECRETS_FILE = original
+
+
 if __name__ == "__main__":
     unittest.main()

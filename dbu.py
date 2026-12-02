@@ -40,6 +40,9 @@ DEFAULT_CONFIG_HOME = Path(
 SETTINGS_FILE = Path(
     os.environ.get("DBU_CONFIG_FILE", str(DEFAULT_CONFIG_HOME / "dbu" / "settings.json"))
 ).expanduser()
+SECRETS_FILE = Path(
+    os.environ.get("DBU_SECRETS_FILE", str(DEFAULT_CONFIG_HOME / "dbu" / "secrets.json"))
+).expanduser()
 CRON_BEGIN = "# BEGIN DBU MANAGED"
 CRON_END = "# END DBU MANAGED"
 MOUNT_TARGET = "/dbu-data"
@@ -225,6 +228,11 @@ def default_settings() -> dict[str, Any]:
             "region": "",
         },
         "database_presets": {},
+        "notifications": {
+            "enabled": False,
+            "on_success": False,
+            "channel": "webhook",
+        },
     }
 
 
@@ -245,6 +253,7 @@ def load_settings() -> dict[str, Any]:
     encryption = loaded.get("encryption", settings["encryption"])
     s3 = loaded.get("s3", settings["s3"])
     database_presets = loaded.get("database_presets", settings["database_presets"])
+    notifications = loaded.get("notifications", settings["notifications"])
     if not isinstance(backup_dir, str) or not backup_dir.strip():
         raise DBUError("В настройках DBU неверно задан backup_dir")
     if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 1:
@@ -257,6 +266,8 @@ def load_settings() -> dict[str, Any]:
         raise DBUError("В настройках DBU неверно задан s3")
     if not isinstance(database_presets, dict):
         raise DBUError("В настройках DBU неверно задан database_presets")
+    if not isinstance(notifications, dict):
+        raise DBUError("В настройках DBU неверно задан notifications")
 
     merged_schedule = {**settings["schedule"], **schedule}
     if not isinstance(merged_schedule["enabled"], bool):
@@ -316,10 +327,18 @@ def load_settings() -> dict[str, Any]:
             raise DBUError(f"Некорректный preset базы данных для {container_name}")
         normalized_presets[container_name] = {"engine": engine, "username": username}
 
+    merged_notifications = {**settings["notifications"], **notifications}
+    for field in ("enabled", "on_success"):
+        if not isinstance(merged_notifications[field], bool):
+            raise DBUError(f"В настройках DBU notifications.{field} должен быть boolean")
+    if merged_notifications["channel"] not in {"webhook", "telegram"}:
+        raise DBUError("В настройках DBU notifications.channel должен быть webhook или telegram")
+
     settings["backup_dir"] = backup_dir
     settings["retention_days"] = retention_days
     settings["schedule"] = merged_schedule
     settings["encryption"] = merged_encryption
+    settings["notifications"] = merged_notifications
     settings["s3"] = merged_s3
     settings["database_presets"] = normalized_presets
     return settings
@@ -467,6 +486,130 @@ def upload_to_s3(path: Path, settings: dict[str, Any]) -> str:
     command = build_s3_upload_command(path, settings)
     run_command(command)
     return command[4]
+
+
+def load_secrets() -> dict[str, str]:
+    if not SECRETS_FILE.exists():
+        return {}
+    try:
+        loaded = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        log(f"ПРЕДУПРЕЖДЕНИЕ: не удалось прочитать {SECRETS_FILE}: {exc}")
+        return {}
+    if not isinstance(loaded, dict):
+        log(f"ПРЕДУПРЕЖДЕНИЕ: {SECRETS_FILE} имеет некорректный формат")
+        return {}
+    return {str(key): str(value) for key, value in loaded.items() if isinstance(value, str)}
+
+
+def save_secrets(secrets: dict[str, str]) -> None:
+    SECRETS_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=".secrets-",
+            suffix=".json",
+            dir=SECRETS_FILE.parent,
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(secrets, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        temporary.chmod(0o600)
+        os.replace(temporary, SECRETS_FILE)
+    except OSError as exc:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise DBUError(f"Не удалось сохранить секреты уведомлений: {exc}") from exc
+
+
+def notification_secret(name: str) -> str:
+    env_name = {
+        "webhook_url": "DBU_WEBHOOK_URL",
+        "telegram_bot_token": "DBU_TELEGRAM_BOT_TOKEN",
+        "telegram_chat_id": "DBU_TELEGRAM_CHAT_ID",
+    }[name]
+    return os.environ.get(env_name) or load_secrets().get(name, "")
+
+
+def build_webhook_payload(event: str, message: str) -> dict[str, str]:
+    return {
+        "text": message,
+        "content": message,
+        "event": event,
+        "source": "dbu",
+    }
+
+
+def post_json(url: str, payload: dict[str, Any], timeout: int = 10) -> None:
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "dbu-backup",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            response.read(1)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise DBUError(f"HTTP-уведомление не отправлено: {exc}") from exc
+
+
+def send_notification(event: str, message: str) -> bool:
+    """Best-effort notification. Never raises."""
+    try:
+        settings = load_settings()["notifications"]
+        if not settings["enabled"]:
+            return False
+        text = message[:3800]
+        channel = settings["channel"]
+        if channel == "telegram":
+            token = notification_secret("telegram_bot_token")
+            chat_id = notification_secret("telegram_chat_id")
+            if not token or not chat_id:
+                log("ПРЕДУПРЕЖДЕНИЕ: уведомления включены, но Telegram token/chat_id не заданы")
+                return False
+            post_json(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                {"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+            )
+        else:
+            url = notification_secret("webhook_url")
+            if not url:
+                log("ПРЕДУПРЕЖДЕНИЕ: уведомления включены, но webhook URL не задан")
+                return False
+            post_json(url, build_webhook_payload(event, text))
+        return True
+    except DBUError as exc:
+        log(f"ПРЕДУПРЕЖДЕНИЕ: {exc}")
+        return False
+    except Exception as exc:  # noqa: BLE001 - notifications must never break backup
+        log(f"ПРЕДУПРЕЖДЕНИЕ: уведомление не отправлено: {exc}")
+        return False
+
+
+def notify_backup_result(success: bool, detail: str) -> None:
+    settings = load_settings()["notifications"]
+    if not settings["enabled"]:
+        return
+    if success and not settings["on_success"]:
+        return
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    host = os.uname().nodename if hasattr(os, "uname") else "host"
+    if success:
+        message = f"✅ DBU: резервная копия создана\n{host}\n{stamp}\n{detail}"
+    else:
+        message = f"❌ DBU: резервная копия не создана\n{host}\n{stamp}\n{detail}"
+    send_notification("backup_success" if success else "backup_failure", message)
 
 
 def build_database_dump_command(
@@ -2348,6 +2491,87 @@ def configure_database_presets(settings: dict[str, Any]) -> dict[str, Any]:
     return candidate
 
 
+def configure_notifications(settings: dict[str, Any]) -> dict[str, Any]:
+    current = settings["notifications"]
+    while True:
+        choice = choose_menu(
+            "Уведомления",
+            [
+                f"Уведомления: {'включены' if current['enabled'] else 'выключены'}",
+                f"Сообщать об успехе: {'да' if current['on_success'] else 'нет'}",
+                f"Канал: {'Telegram' if current['channel'] == 'telegram' else 'Webhook'}",
+                "Настроить webhook URL",
+                "Настроить Telegram token и chat_id",
+                "Отправить тестовое уведомление",
+                "Назад",
+            ],
+        )
+        if choice is None or choice == 6:
+            return settings
+
+        candidate = copy.deepcopy(settings)
+        if choice == 0:
+            candidate["notifications"]["enabled"] = not current["enabled"]
+            update_settings(candidate, sync_cron=False)
+            current = candidate["notifications"]
+            print("Уведомления включены" if current["enabled"] else "Уведомления выключены")
+            pause()
+        elif choice == 1:
+            candidate["notifications"]["on_success"] = not current["on_success"]
+            update_settings(candidate, sync_cron=False)
+            current = candidate["notifications"]
+            print(
+                "Успешные бэкапы будут сопровождаться уведомлением"
+                if current["on_success"]
+                else "Уведомления об успехе отключены"
+            )
+            pause()
+        elif choice == 2:
+            channel = choose_menu("Канал уведомлений", ["Webhook", "Telegram", "Назад"])
+            if channel is None or channel == 2:
+                continue
+            candidate["notifications"]["channel"] = "webhook" if channel == 0 else "telegram"
+            update_settings(candidate, sync_cron=False)
+            current = candidate["notifications"]
+            print(f"Канал: {current['channel']}")
+            pause()
+        elif choice == 3:
+            secrets = load_secrets()
+            value = input(
+                f"Webhook URL (Slack-compatible JSON) [{secrets.get('webhook_url', '')}]: "
+            ).strip()
+            if value:
+                parsed = urlparse(value)
+                if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                    raise DBUError("Webhook URL должен быть http(s) URL")
+                if parsed.username or parsed.password:
+                    raise DBUError("Не помещайте credentials в webhook URL")
+                secrets["webhook_url"] = value
+                save_secrets(secrets)
+                print("Webhook URL сохранён в secrets.json (0600)")
+            else:
+                print("Webhook URL не изменён")
+            pause()
+        elif choice == 4:
+            secrets = load_secrets()
+            token = input("Telegram bot token (Enter — оставить текущий): ").strip()
+            if token:
+                secrets["telegram_bot_token"] = token
+            chat_id = input(
+                f"Telegram chat_id [{secrets.get('telegram_chat_id', '')}]: "
+            ).strip()
+            if chat_id:
+                secrets["telegram_chat_id"] = chat_id
+            save_secrets(secrets)
+            print("Telegram credentials сохранены в secrets.json (0600)")
+            pause()
+        elif choice == 5:
+            ok = send_notification("test", "🔔 DBU: тестовое уведомление")
+            print("Уведомление отправлено" if ok else "Уведомление не отправлено; смотрите предупреждение выше")
+            pause()
+    return settings
+
+
 def configure_storage_and_schedule(backup_dir: Path) -> Path:
     settings = load_settings()
     settings["backup_dir"] = str(backup_dir.expanduser().resolve())
@@ -2362,10 +2586,11 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
                 f"S3 upload: {'включён' if settings['s3']['enabled'] else 'выключен'}",
                 f"Шифрование age: {'включено' if settings['encryption']['enabled'] else 'выключено'}",
                 f"DB logical dumps: {len(settings['database_presets'])} preset(s)",
+                f"Уведомления: {'включены' if settings['notifications']['enabled'] else 'выключены'}",
                 "Назад",
             ],
         )
-        if choice is None or choice == 7:
+        if choice is None or choice == 8:
             return backup_dir
 
         if choice == 0:
@@ -2408,6 +2633,8 @@ def configure_storage_and_schedule(backup_dir: Path) -> Path:
             settings = configure_encryption(settings)
         elif choice == 6:
             settings = configure_database_presets(settings)
+        elif choice == 7:
+            settings = configure_notifications(settings)
 
 
 def pause() -> None:
@@ -2427,13 +2654,18 @@ def interactive_backup(backup_dir: Path) -> None:
     selected = choose_multiple("Выберите контейнеры для бэкапа", names)
     if not selected:
         return
-    create_backup(
-        [names[index] for index in selected],
-        backup_dir,
-        timeout=30,
-        include_images=True,
-        assume_yes=False,
-    )
+    try:
+        archive = create_backup(
+            [names[index] for index in selected],
+            backup_dir,
+            timeout=30,
+            include_images=True,
+            assume_yes=False,
+        )
+    except DBUError as exc:
+        notify_backup_result(False, str(exc))
+        raise
+    notify_backup_result(True, f"{archive.name} ({human_size(archive.stat().st_size)})")
     pause()
 
 
@@ -3009,12 +3241,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             names = list_container_names() if args.all else args.containers
             if not names:
                 raise DBUError("Укажите имена контейнеров или --all")
-            create_backup(
+            archive = create_backup(
                 names,
                 backup_dir,
                 timeout=args.timeout,
                 include_images=not args.skip_images,
                 assume_yes=args.yes,
+            )
+            notify_backup_result(
+                True,
+                f"{archive.name} ({human_size(archive.stat().st_size)})",
             )
         elif args.command == "list":
             list_backups(backup_dir)
@@ -3058,6 +3294,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             manage_installation("remove")
         return 0
     except (DBUError, OSError, ValueError) as exc:
+        if args.command == "backup":
+            notify_backup_result(False, str(exc))
         print(f"DBU: ошибка: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
