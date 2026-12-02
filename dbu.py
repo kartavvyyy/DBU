@@ -1412,6 +1412,177 @@ def extract_archive_member(archive_path: Path, relative: str, destination: Path)
         destination.chmod(0o600)
 
 
+def scan_tar_stream(stream: BinaryIO, label: str) -> tuple[int, int]:
+    """Fully read a tar stream and return (file_count, total_bytes)."""
+    files = 0
+    total = 0
+    try:
+        with tarfile.open(fileobj=stream, mode="r:*") as archive:
+            for member in archive:
+                safe_archive_path(member.name)
+                if member.issym() or member.islnk():
+                    validate_link(member)
+                elif not (member.isfile() or member.isdir()):
+                    raise DBUError(f"{label}: недопустимый тип файла {member.name}")
+                if not member.isfile():
+                    continue
+                handle = archive.extractfile(member)
+                if handle is None:
+                    raise DBUError(f"{label}: не удалось прочитать {member.name}")
+                with handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                files += 1
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise DBUError(f"{label}: повреждённый tar: {exc}") from exc
+    finally:
+        stream.seek(0)
+    return files, total
+
+
+def human_size(value: int) -> str:
+    size = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+    return f"{value} B"
+
+
+def dry_run_restore(
+    archive_path: Path,
+    backup_dir: Path,
+    *,
+    age_identity: Path | None = None,
+    selected_container: str | None = None,
+) -> int:
+    """Read-only restore rehearsal. Returns the number of problems found."""
+    problems: list[str] = []
+    with plaintext_archive(archive_path, backup_dir, age_identity) as plain_archive:
+        manifest = verify_archive(plain_archive)
+        records = manifest["containers"]
+        if selected_container:
+            records = [container_record(manifest, selected_container)]
+        print(f"Архив: {archive_path.name}")
+        print(f"Создан: {manifest.get('created_at', 'неизвестно')}")
+        encryption = manifest.get("encryption") or {}
+        print(f"Шифрование: {encryption.get('algorithm', 'none')}")
+        print(f"Контейнеров: {len(records)}")
+        if manifest.get("compose_projects"):
+            print(f"Compose-проектов: {len(manifest['compose_projects'])}")
+        print("")
+
+        with tarfile.open(plain_archive, mode="r:") as outer:
+            members = _archive_members(outer)
+            root = next(
+                name for name in members if name.endswith("/manifest.json")
+            ).rsplit("/", 1)[0]
+
+            for record in records:
+                name = record["name"]
+                print(f"[{name}]")
+                live_inspect: dict[str, Any] | None = None
+                try:
+                    live_inspect = docker_inspect(name)
+                except DBUError:
+                    print("  контейнер: не найден на этом Docker-хосте")
+                    print("  при восстановлении потребуется сначала создать его")
+
+                live_mounts = (
+                    {item["destination"]: item for item in persistent_mounts(live_inspect)}
+                    if live_inspect
+                    else {}
+                )
+                for mount in record.get("mounts", []):
+                    label = f"{mount['type']} {mount['destination']}"
+                    member_name = f"{root}/{safe_archive_path(mount['archive']).as_posix()}"
+                    handle = outer.extractfile(members[member_name])
+                    if handle is None:
+                        problems.append(f"{name}: не читается снимок {label}")
+                        print(f"  {label}: ОШИБКА чтения")
+                        continue
+                    try:
+                        with handle:
+                            files, total = scan_tar_stream(handle, f"{name} {label}")
+                    except DBUError as exc:
+                        problems.append(str(exc))
+                        print(f"  {label}: ОШИБКА — {exc}")
+                    else:
+                        print(f"  {label}: {files} файлов, {human_size(total)}")
+
+                    target = live_mounts.get(mount["destination"])
+                    if live_inspect is None:
+                        continue
+                    if target is None:
+                        problems.append(
+                            f"{name}: у целевого контейнера нет mount {mount['destination']}"
+                        )
+                        print(f"    ВНИМАНИЕ: у живого контейнера нет этого mount")
+                    elif target["type"] != mount["type"]:
+                        problems.append(
+                            f"{name}: тип mount {mount['destination']} не совпадает "
+                            f"({target['type']} вместо {mount['type']})"
+                        )
+
+                image_relative = record.get("image_archive")
+                if image_relative:
+                    member_name = f"{root}/{safe_archive_path(image_relative).as_posix()}"
+                    handle = outer.extractfile(members[member_name])
+                    if handle is None:
+                        problems.append(f"{name}: не читается snapshot-образ")
+                    else:
+                        try:
+                            with handle:
+                                files, total = scan_tar_stream(handle, f"{name} image")
+                        except DBUError as exc:
+                            problems.append(str(exc))
+                            print(f"  snapshot-образ: ОШИБКА — {exc}")
+                        else:
+                            print(f"  snapshot-образ: {files} слоёв/файлов, {human_size(total)}")
+                else:
+                    print("  snapshot-образ: отсутствует")
+
+                database_dump = record.get("database_dump")
+                if database_dump:
+                    member_name = (
+                        f"{root}/{safe_archive_path(database_dump['archive']).as_posix()}"
+                    )
+                    handle = outer.extractfile(members[member_name])
+                    if handle is None:
+                        problems.append(f"{name}: не читается logical DB dump")
+                    else:
+                        try:
+                            with handle, gzip.GzipFile(fileobj=handle, mode="rb") as sql:
+                                total = 0
+                                while True:
+                                    chunk = sql.read(1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    total += len(chunk)
+                        except (OSError, EOFError) as exc:
+                            problems.append(f"{name}: повреждён logical DB dump: {exc}")
+                            print(f"  DB dump ({database_dump['engine']}): ОШИБКА — {exc}")
+                        else:
+                            print(
+                                f"  DB dump ({database_dump['engine']}): "
+                                f"{human_size(total)} SQL после распаковки"
+                            )
+                if not record.get("mounts") and not image_relative and not database_dump:
+                    print("  нет данных для восстановления")
+                print("")
+
+    if problems:
+        print(f"Найдено проблем: {len(problems)}")
+        for problem in problems:
+            print(f"  - {problem}")
+    else:
+        print("Тест восстановления пройден: архивы читаются, mounts совместимы.")
+    return len(problems)
+
+
 def load_compose_snapshot_image(
     archive_path: Path, relative: str, backup_dir: Path
 ) -> None:
@@ -2628,6 +2799,32 @@ def interactive_verify_archive(backup_dir: Path) -> None:
     pause()
 
 
+def interactive_test_restore(backup_dir: Path) -> None:
+    archives = sorted(
+        {
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar"),
+            *backup_dir.glob(f"{BACKUP_PREFIX}*.tar.age"),
+        },
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if not archives:
+        print(f"Архивы DBU в {backup_dir} не найдены")
+        pause()
+        return
+    labels = [backup_display_name(path) for path in archives]
+    labels.append("Назад")
+    selected = choose_menu(f"Тест восстановления — архивы в {backup_dir}", labels)
+    if selected is None or selected == len(archives):
+        return
+    archive = archives[selected]
+    identity = prompt_age_identity() if archive.suffix == ".age" else None
+    problems = dry_run_restore(archive, backup_dir, age_identity=identity)
+    if problems:
+        print("Архив формально читается, но есть замечания выше.")
+    pause()
+
+
 def interactive_upload_to_s3(backup_dir: Path) -> None:
     settings = load_settings()
     s3_settings = settings["s3"]
@@ -2699,6 +2896,7 @@ def menu(backup_dir: Path) -> None:
                 "Восстановить Compose-проект",
                 "Список резервных копий",
                 "Проверить архив",
+                "Тест восстановления",
                 "Проверить Docker и настройки",
                 "Каталог копий и расписание",
                 "Отправить архив в S3",
@@ -2706,7 +2904,7 @@ def menu(backup_dir: Path) -> None:
                 "Выход",
             ],
         )
-        if choice is None or choice == 9:
+        if choice is None or choice == 10:
             return
         try:
             if choice == 0:
@@ -2721,13 +2919,15 @@ def menu(backup_dir: Path) -> None:
             elif choice == 4:
                 interactive_verify_archive(backup_dir)
             elif choice == 5:
+                interactive_test_restore(backup_dir)
+            elif choice == 6:
                 doctor(backup_dir)
                 pause()
-            elif choice == 6:
-                backup_dir = configure_storage_and_schedule(backup_dir)
             elif choice == 7:
-                interactive_upload_to_s3(backup_dir)
+                backup_dir = configure_storage_and_schedule(backup_dir)
             elif choice == 8:
+                interactive_upload_to_s3(backup_dir)
+            elif choice == 9:
                 if confirm("Скачать и установить актуальную версию DBU с GitHub?", assume_yes=False):
                     manage_installation("update")
                     print("Обновление завершено. Перезапускаю меню...")
@@ -2761,6 +2961,13 @@ def build_parser() -> argparse.ArgumentParser:
     verify = subparsers.add_parser("verify", help="проверить архив и контрольные суммы")
     verify.add_argument("archive", type=Path)
     verify.add_argument("--identity", type=Path, help="путь к приватному age identity для .age архива")
+
+    dry_run = subparsers.add_parser(
+        "test", help="прочитать архив и показать, что восстановится, без записи в Docker"
+    )
+    dry_run.add_argument("archive", type=Path)
+    dry_run.add_argument("--container", help="проверить только один контейнер из архива")
+    dry_run.add_argument("--identity", type=Path, help="путь к приватному age identity для .age архива")
 
     restore = subparsers.add_parser("restore", help="восстановить данные и/или snapshot-образ")
     restore.add_argument("archive", type=Path)
@@ -2819,6 +3026,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             names = ", ".join(item["name"] for item in manifest["containers"])
             print(f"Архив проверен: {names}")
+        elif args.command == "test":
+            problems = dry_run_restore(
+                args.archive.expanduser(),
+                backup_dir,
+                age_identity=args.identity,
+                selected_container=args.container,
+            )
+            if problems:
+                return 1
         elif args.command == "restore":
             restore_backup(
                 args.archive.expanduser(),

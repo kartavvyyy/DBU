@@ -6,7 +6,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -413,6 +413,90 @@ class SettingsAndScheduleTests(unittest.TestCase):
             compressed,
         )
         self.assertEqual(received, [raw_dump])
+
+
+class RestoreRehearsalTests(unittest.TestCase):
+    def _write_archive(self, path: Path) -> None:
+        mount_buffer = io.BytesIO()
+        with tarfile.open(fileobj=mount_buffer, mode="w:gz") as mount_tar:
+            payload = b"hello\n"
+            info = tarfile.TarInfo("config.txt")
+            info.size = len(payload)
+            mount_tar.addfile(info, io.BytesIO(payload))
+        mount_bytes = mount_buffer.getvalue()
+
+        sql = gzip.compress(b"CREATE TABLE t (id int);\n")
+        manifest = {
+            "format_version": dbu.FORMAT_VERSION,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "encryption": {"algorithm": "none"},
+            "containers": [
+                {
+                    "name": "app",
+                    "slug": "app",
+                    "image_ref": None,
+                    "image_archive": None,
+                    "mounts": [
+                        {
+                            "type": "volume",
+                            "source": "appdata",
+                            "destination": "/data",
+                            "archive": "containers/app/mount-000.tar",
+                        }
+                    ],
+                    "database_dump": {
+                        "engine": "postgresql",
+                        "username": "postgres",
+                        "archive": "containers/app/database.sql.gz",
+                    },
+                }
+            ],
+            "files": {
+                "containers/app/mount-000.tar": hashlib.sha256(mount_bytes).hexdigest(),
+                "containers/app/database.sql.gz": hashlib.sha256(sql).hexdigest(),
+            },
+        }
+        with tarfile.open(path, "w") as archive:
+            manifest_bytes = json.dumps(manifest).encode()
+            info = tarfile.TarInfo("dbu_backup_test/manifest.json")
+            info.size = len(manifest_bytes)
+            archive.addfile(info, io.BytesIO(manifest_bytes))
+            for name, payload in (
+                ("containers/app/mount-000.tar", mount_bytes),
+                ("containers/app/database.sql.gz", sql),
+            ):
+                info = tarfile.TarInfo(f"dbu_backup_test/{name}")
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+
+    def test_rehearsal_reads_mounts_and_database_dump(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "backup.tar"
+            self._write_archive(path)
+            with patch("dbu.docker_inspect", side_effect=dbu.DBUError("not found")):
+                with redirect_stdout(StringIO()) as output:
+                    problems = dbu.dry_run_restore(path, Path(temp_dir))
+            self.assertEqual(problems, 0)
+            text = output.getvalue()
+            self.assertIn("1 файлов", text)
+            self.assertIn("SQL после распаковки", text)
+            self.assertIn("не найден на этом Docker-хосте", text)
+
+    def test_rehearsal_reports_mount_mismatch_for_live_container(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "backup.tar"
+            self._write_archive(path)
+            inspect = {
+                "State": {"Running": True},
+                "Mounts": [
+                    {"Type": "bind", "Source": "/srv/other", "Destination": "/data"}
+                ],
+            }
+            with patch("dbu.docker_inspect", return_value=inspect):
+                with redirect_stdout(StringIO()) as output:
+                    problems = dbu.dry_run_restore(path, Path(temp_dir))
+            self.assertGreater(problems, 0)
+            self.assertIn("не совпадает", output.getvalue())
 
 
 if __name__ == "__main__":

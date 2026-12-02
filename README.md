@@ -119,6 +119,14 @@ dbu restore backup.tar.age --identity /secure/path/age-identity.txt
 
 Ограничения: host-порты нового проекта могут конфликтовать с исходным стеком, а внешние secrets/configs и несохранённые файлы вне bind mounts нужно проверить вручную. Compose-конфиг может содержать подставленные секреты, поэтому включайте age-шифрование.
 
+## Тест восстановления
+
+Пункт **Тест восстановления** (или `dbu test <archive>`) — это read-only репетиция: DBU заново проверяет SHA-256 и manifest, полностью читает вложенные tar-снимки mounts и snapshot-образы, распаковывает logical DB dump в память и сравнивает mounts с живым контейнером, если он существует.
+
+Ничего не пишется в Docker, volumes, базы данных и рабочие каталоги; расшифрованная копия `.age` живёт во временном каталоге и удаляется. Отчёт показывает по каждому контейнеру: найден ли он, сколько файлов и байт в каждом mount, размер SQL после распаковки и несовпадения типов mounts. Код выхода `1`, если найдены проблемы.
+
+Тест не заменяет реальное восстановление: он не проверяет свободное место, права, совместимость SQL с версией СУБД и запуск сервиса.
+
 
 ## Logical backups PostgreSQL и MySQL/MariaDB
 
@@ -145,6 +153,9 @@ python3 dbu.py backup --all --skip-images
 python3 dbu.py list
 python3 dbu.py verify ~/.local/state/dbu/backups/dbu-backup-20260101T030000123456Z-grafana-postgres.tar
 python3 dbu.py verify backup.tar.age --identity /secure/path/age-identity.txt
+
+# тест восстановления без записи в Docker и рабочие volumes
+python3 dbu.py test backup.tar --container postgres
 
 # восстановить и образ, и данные; перед перезаписью будет запрос подтверждения
 python3 dbu.py restore ~/.local/state/dbu/backups/dbu-backup-20260101T030000123456Z-grafana-postgres.tar
